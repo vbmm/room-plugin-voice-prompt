@@ -102,7 +102,7 @@ function resolveFocusedVoiceContext(): {
     return {
       composerKey: best.key,
       projectId: best.projectId,
-      threadId: best.threadId ?? urlThreadId,
+      threadId: best.threadId,
     };
   }
   return { composerKey: null, projectId: null, threadId: urlThreadId };
@@ -293,7 +293,13 @@ async function executeComposerReframe(params: {
         requestId: null,
         abortController: null,
       });
-      await composer.submit({ experimental_data: { reframed: !result.skipped, source } });
+      try {
+        await composer.submit({ experimental_data: { reframed: !result.skipped, source } });
+      } catch (submitErr) {
+        // Cloudroom shows its own submit error; the rewrite and Undo to raw stay in place.
+        console.warn("[voice-prompt] submit after reframe failed:", submitErr);
+        return;
+      }
       if (getComposerState(composer.key).runId === runId) setComposerState(composer.key, IDLE_STATE);
     } else {
       setComposerState(composer.key, {

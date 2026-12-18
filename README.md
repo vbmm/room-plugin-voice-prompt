@@ -31,6 +31,12 @@ From GitHub:
 room-cli plugin install https://github.com/vbmm/room-plugin-voice-prompt
 ```
 
+To stay on a release line, install from a version range. `room-cli plugin update` then moves you to later `0.6.x` releases:
+
+```sh
+room-cli plugin install 'git:https://github.com/vbmm/room-plugin-voice-prompt.git@^0.6.0'
+```
+
 The repository ships the built `dist/` folder, so neither install runs npm.
 
 ## Settings

@@ -501,7 +501,10 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
         });
         if (!started) throw new Error("the helper did not start a turn");
       } catch (err) {
-        if (activeReq.aborted) throw new Error("Reframe cancelled.");
+        if (activeReq.aborted) {
+          await dropWarmThread(true);
+          throw new Error("Reframe cancelled.");
+        }
         // Warm thread disappeared, died, or did not start a turn; drop it and cold-spawn once.
         room.log.warn(`warm helper ${threadId} unusable, spawning a new one: ${String(err)}`);
         await dropWarmThread(true);

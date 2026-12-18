@@ -20307,7 +20307,10 @@ ${manifest.text}`);
         });
         if (!started) throw new Error("the helper did not start a turn");
       } catch (err) {
-        if (activeReq.aborted) throw new Error("Reframe cancelled.");
+        if (activeReq.aborted) {
+          await dropWarmThread(true);
+          throw new Error("Reframe cancelled.");
+        }
         room.log.warn(`warm helper ${threadId} unusable, spawning a new one: ${String(err)}`);
         await dropWarmThread(true);
         warmHit = false;
