@@ -1,0 +1,52 @@
+{
+  "name": "room-plugin-voice-prompt",
+  "version": "0.6.0",
+  "type": "module",
+  "description": "Rewrites Cloudroom voice transcripts, and typed prompts on demand, into clear agent prompts using a hidden helper agent.",
+  "license": "MIT",
+  "author": "vbmm (https://github.com/vbmm)",
+  "homepage": "https://github.com/vbmm/room-plugin-voice-prompt#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vbmm/room-plugin-voice-prompt.git"
+  },
+  "bugs": {
+    "url": "https://github.com/vbmm/room-plugin-voice-prompt/issues"
+  },
+  "keywords": [
+    "cloudroom",
+    "cloudroom-plugin",
+    "voice",
+    "prompt"
+  ],
+  "engines": {
+    "room": ">=208.0",
+    "roomPluginSdk": ">=0.6.59"
+  },
+  "room": {
+    "name": "Voice Prompt",
+    "description": "Rewrites voice transcripts, and typed prompts on demand, into clear agent prompts with a hidden helper agent.",
+    "branding": {
+      "icon": "./assets/icon.svg"
+    },
+    "server": "./server.ts",
+    "app": "./app.tsx",
+    "skills": []
+  },
+  "dependencies": {
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@cloudroom-dev/plugin-sdk": "0.6.59",
+    "@types/node": "^22.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "typescript": "^5.7.0"
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test lib.test.ts",
+    "typecheck": "tsc --noEmit -p .",
+    "build": "room-cli plugin build",
+    "check": "npm run typecheck && npm test"
+  }
+}
