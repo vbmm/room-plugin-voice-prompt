@@ -9,7 +9,7 @@ For typed prompts, it adds a sparkle button next to **Send** that rewrites the d
 - **Voice Mode transcripts.** When Cloudroom finishes a transcription, the plugin rewrites it before the text reaches the composer. A banner shows the progress and offers **Undo to raw**.
 - **Short replies stay raw.** Voice transcripts under 5 words ("yes", "looks good") and messages that start with a `/command` or `!command` go through unchanged.
 - **Typed prompts.** Click the sparkle button next to **Send** to rewrite and send. Shift-click it, or use **Reframe + Sharpen draft (preview)** in the **+** menu, to rewrite without sending. The **Send** menu has **Reframe + Sharpen & Send**.
-- **Failure keeps your text.** If the helper fails or times out (45 seconds), your original words stay in the composer and a banner says why.
+- **Failure keeps your text.** If the helper fails, your original words stay in the composer and a banner says why. A voice rewrite gives up after 55 seconds.
 
 ## Requirements
 
@@ -45,9 +45,9 @@ Open them in **Settings > Plugins > Voice Prompt**, or use `room-cli plugin conf
 | `routingMode` | `auto` | `auto` or `fixed`. |
 | `providerId` | `acp-antigravity` | Provider used in fixed mode, as `room-cli provider list` names it. |
 | `model` | `gemini-4-neon` | Model used in fixed mode. |
-| `reasoningLevel` | `low` | `low`, `medium`, or `high`. Low is fastest. |
+| `reasoningLevel` | `low` | `low`, `medium`, or `high`, for every helper model. Low is fastest. |
 
-In auto mode, the plugin reads your usage limits every 30 seconds. It puts Haiku first once Gemini reaches 80% of a limit and Claude has not. It skips a provider at 100%. Antigravity's `Weekly · 3P` window counts only for third-party models, so it is ignored for Gemini.
+In auto mode, the plugin tries only providers whose sign-in state is ready. It reads your usage limits every 30 seconds, puts Haiku first once Gemini reaches 80% of a limit and Claude has not, and skips a provider at 100%. Antigravity's `Weekly · 3P` window counts only for third-party models, so it is ignored for Gemini.
 
 Fixed mode uses `providerId` and `model`, with Haiku (or Gemini, when the fixed provider is Claude Code) as the backup.
 
@@ -65,9 +65,9 @@ The helper agent receives:
 
 - your raw prompt;
 - the title and the last 6 messages of the current thread, 1,600 characters at most;
-- for a project thread, the project name, its top-level file names, and short excerpts of `AGENTS.md` (or `README.md`), `package.json`, or `pyproject.toml`.
+- for a project thread, the project name, up to 20 of its file names, and short excerpts of `AGENTS.md` (or `README.md`) and `package.json`. For a project on this machine, it reads `pyproject.toml` when there is no `package.json`.
 
-The plugin skips dot files such as `.env`, lock files, and binary assets. The helper is told not to use tools or run the task. It runs on your own provider account, like any other thread, so its usage counts against your plan.
+The plugin skips dot files such as `.env`, lock files, and binary assets. The helper is told not to use tools or run the task. It is a normal agent thread with your provider's default permissions, so this is an instruction, not a sandbox. It runs on your own provider account, like any other thread, so its usage counts against your plan.
 
 The helper thread is hidden. The plugin reuses it for up to 8 rewrites, then deletes it. It also deletes the thread after 10 idle minutes, on any error, and when the plugin unloads.
 
@@ -83,8 +83,8 @@ Wrapping `fetch` depends on Cloudroom's transcription endpoints. If a Cloudroom 
 
 ```sh
 npm install
-npm run check          # typecheck and unit tests
 room-cli plugin build  # writes dist/
+npm run check          # typecheck, unit tests, and app.test.mjs against dist/app.js
 room-cli plugin install .
 room-cli plugin logs voice-prompt
 ```

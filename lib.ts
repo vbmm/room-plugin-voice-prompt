@@ -195,7 +195,7 @@ export function selectHelperCandidates(
   const haiku: HelperCandidate = {
     providerId: FALLBACK_PROVIDER,
     model: FALLBACK_MODEL,
-    reasoningLevel: "low",
+    reasoningLevel: options.reasoningLevel || DEFAULT_REASONING,
   };
 
   const pct = (pid: string): number | null =>
@@ -222,9 +222,9 @@ export function selectHelperCandidates(
   const claudePct = pct(FALLBACK_PROVIDER);
   const preferHaiku = gemPct !== null && gemPct >= 80 && (claudePct === null || claudePct < 80);
 
-  const ordered = (preferHaiku ? [haiku, gemini] : [gemini, haiku]).filter(isAvailable);
-  const notExhausted = ordered.filter((c) => !isExhausted(c.providerId));
-  return notExhausted.length > 0 ? notExhausted : ordered;
+  return (preferHaiku ? [haiku, gemini] : [gemini, haiku]).filter(
+    (c) => isAvailable(c) && !isExhausted(c.providerId),
+  );
 }
 
 export function formatThreadContext(
@@ -299,7 +299,8 @@ export function extractRewrittenPrompt(rawOutput: string | null | undefined): st
     const inner = tagged[1].trim();
     return inner.length > 0 ? inner : null;
   }
-  const fenced = rawOutput.match(/```(?:draft|markdown|md|text)?\n([\s\S]*?)\n```/i);
+  // Only a reply that is one fenced block as a whole; a fence inside a prompt is part of the prompt.
+  const fenced = rawOutput.trim().match(/^```(?:draft|markdown|md|text)?\n([\s\S]*?)\n```$/i);
   if (fenced) {
     const inner = fenced[1].trim();
     return inner.length > 0 ? inner : null;

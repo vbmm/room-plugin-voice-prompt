@@ -55,6 +55,8 @@ export const rpcContract = defineRpcContract({
 });
 
 const REFRAME_TIMEOUT_MS = 45_000;
+const LOOKUP_TIMEOUT_MS = 3_000;
+const TURN_START_TIMEOUT_MS = 15_000;
 const TRANSIENT_RETRY_DELAY_MS = 1_500;
 
 function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
@@ -150,9 +152,8 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
   let warmThread: WarmThreadState | null = null;
   let helperQueue: Promise<unknown> = Promise.resolve();
   let cachedPersonalProjectId: string | null = null;
-  let usageCache: { expiresAt: number; data: Record<string, ProviderUsageEntryLike> } | null = null;
-  let providersCache: { expiresAt: number; ids: ReadonlySet<string> } | null = null;
   let warmIdleTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
   const projectCache = new Map<string, ProjectCacheEntry>();
   const activeRequests = new Map<string, ActiveRequest>();
 
@@ -176,6 +177,7 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
   // Deletes the reusable helper thread once it has sat idle for WARM_IDLE_TTL_MS, so no hidden thread lingers.
   function scheduleWarmIdleDrop(): void {
     if (warmIdleTimer) clearTimeout(warmIdleTimer);
+    if (disposed) return;
     warmIdleTimer = setTimeout(() => {
       warmIdleTimer = null;
       void runSerialized(async () => {
@@ -188,6 +190,7 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
   }
 
   room.onDispose(async () => {
+    disposed = true;
     if (warmIdleTimer) clearTimeout(warmIdleTimer);
     for (const req of activeRequests.values()) {
       req.aborted = true;
@@ -210,35 +213,44 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
     return personal.id;
   }
 
-  async function getAvailableProvidersCached(): Promise<ReadonlySet<string> | null> {
-    const now = Date.now();
-    if (providersCache && providersCache.expiresAt > now) return providersCache.ids;
-    try {
-      const providers = await room.sdk.providers.list();
-      const ids = new Set(providers.filter((p) => p.available).map((p) => p.id));
-      providersCache = { expiresAt: now + USAGE_CACHE_TTL_MS, ids };
-      return ids;
-    } catch (err) {
-      room.log.warn(`provider lookup failed: ${String(err)}`);
-      return null;
-    }
+  // Serves the last value at once and refreshes it in the background once it is older than
+  // USAGE_CACHE_TTL_MS. Only the very first lookup waits, and for LOOKUP_TIMEOUT_MS at most:
+  // these lookups took 1 to 16 seconds on a real host, which would delay every rewrite.
+  function cachedLookup<T>(name: string, load: () => Promise<T>): () => Promise<T | null> {
+    let value: T | null = null;
+    let fetchedAt = 0;
+    let inFlight: Promise<void> | null = null;
+    const refresh = () => {
+      inFlight ??= load()
+        .then((next) => {
+          value = next;
+          fetchedAt = Date.now();
+        })
+        .catch((err) => room.log.warn(`${name} lookup failed: ${String(err)}`))
+        .finally(() => {
+          inFlight = null;
+        });
+      return inFlight;
+    };
+    return async () => {
+      if (Date.now() - fetchedAt < USAGE_CACHE_TTL_MS) return value;
+      const pending = refresh();
+      if (fetchedAt > 0) return value;
+      await Promise.race([pending, new Promise((resolve) => setTimeout(resolve, LOOKUP_TIMEOUT_MS))]);
+      return value;
+    };
   }
 
-  async function getUsageLimitsCached(): Promise<Record<string, ProviderUsageEntryLike> | null> {
-    const now = Date.now();
-    if (usageCache && usageCache.expiresAt > now) return usageCache.data;
-    try {
-      const raw = await room.sdk.system.usageLimits();
-      if (raw && typeof raw === "object") {
-        const data = raw as unknown as Record<string, ProviderUsageEntryLike>;
-        usageCache = { expiresAt: now + USAGE_CACHE_TTL_MS, data };
-        return data;
-      }
-    } catch (err) {
-      room.log.warn(`usageLimits lookup failed: ${String(err)}`);
-    }
-    return null;
-  }
+  // Providers whose sign-in state is "ready". Null when the lookup has not answered yet.
+  const getReadyProviders = cachedLookup("providerStates", async (): Promise<ReadonlySet<string>> => {
+    const res = await room.sdk.system.providerStates();
+    return new Set(res.providers.filter((p) => p.status === "ready").map((p) => p.providerId));
+  });
+
+  const getUsageLimits = cachedLookup("usageLimits", async () => {
+    const raw = await room.sdk.system.usageLimits();
+    return raw && typeof raw === "object" ? (raw as unknown as Record<string, ProviderUsageEntryLike>) : null;
+  });
 
   async function gatherThreadContext(threadId: string | null | undefined): Promise<{
     threadTitle: string | null;
@@ -439,6 +451,8 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
     }
 
     const spawnHelper = async (): Promise<string> => {
+      if (disposed) throw new Error("Voice Prompt is unloading.");
+      if (activeReq.aborted) throw new Error("Reframe cancelled.");
       const spawned = await room.sdk.threads.spawn({
         projectId: personalProjectId,
         environment: { type: "project-default" },
@@ -469,14 +483,28 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
       activeReq.threadId = threadId;
       warmHit = true;
       try {
-        await room.sdk.threads.send({
+        const [last] = await room.sdk.threads.events.list({ threadId, order: "desc", limit: "1" });
+        const sent = await room.sdk.threads.send({
           threadId,
           mode: "start",
           input: [{ type: "text", text: prompt, mentions: [] }],
         });
-      } catch {
-        // Warm thread disappeared or died; drop and cold-spawn once.
-        await dropWarmThread(false);
+        if (sent.delivery !== "sent") throw new Error("the helper queued the message instead of starting a turn");
+        // The helper is still idle, with the previous rewrite as its output, until this turn starts.
+        // Waiting for the turn to start keeps the idle wait below from returning the previous rewrite.
+        const started = await room.sdk.threads.events.wait({
+          threadId,
+          afterSeq: last ? String(last.seq) : undefined,
+          type: "turn/started",
+          waitMs: String(TURN_START_TIMEOUT_MS),
+          signal: activeReq.controller.signal,
+        });
+        if (!started) throw new Error("the helper did not start a turn");
+      } catch (err) {
+        if (activeReq.aborted) throw new Error("Reframe cancelled.");
+        // Warm thread disappeared, died, or did not start a turn; drop it and cold-spawn once.
+        room.log.warn(`warm helper ${threadId} unusable, spawning a new one: ${String(err)}`);
+        await dropWarmThread(true);
         warmHit = false;
         threadId = await spawnHelper();
       }
@@ -578,8 +606,8 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
         const [personalProjectId, threadInfo, usageMap, availableProviders] = await Promise.all([
           resolvePersonalProjectId(),
           gatherThreadContext(threadId),
-          getUsageLimitsCached(),
-          getAvailableProvidersCached(),
+          getUsageLimits(),
+          getReadyProviders(),
         ]);
 
         const effectiveProjectId = projectId ?? threadInfo.threadProjectId;
@@ -604,7 +632,7 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
         });
         if (candidates.length === 0) {
           throw new Error(
-            "No helper agent is available: sign in to Antigravity or Claude Code, or set Voice Prompt to fixed mode with a provider you use.",
+            "No helper agent is ready: Voice Prompt needs Antigravity or Claude Code signed in and under its usage limit. To use another provider, set the routing mode to fixed.",
           );
         }
 

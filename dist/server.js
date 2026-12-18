@@ -19828,7 +19828,7 @@ function selectHelperCandidates(usageByProvider, options) {
   const haiku = {
     providerId: FALLBACK_PROVIDER,
     model: FALLBACK_MODEL,
-    reasoningLevel: "low"
+    reasoningLevel: options.reasoningLevel || DEFAULT_REASONING
   };
   const pct = (pid) => usageByProvider ? maxApplicableUsagePercent(pid, usageByProvider[pid]) : null;
   const isExhausted = (pid) => {
@@ -19842,16 +19842,16 @@ function selectHelperCandidates(usageByProvider, options) {
       reasoningLevel: options.reasoningLevel || DEFAULT_REASONING
     };
     const backup = primary.providerId === FALLBACK_PROVIDER ? gemini : haiku;
-    const ordered2 = [primary, ...isAvailable(backup) ? [backup] : []];
-    const notExhausted2 = ordered2.filter((c) => !isExhausted(c.providerId));
-    return notExhausted2.length > 0 ? notExhausted2 : ordered2;
+    const ordered = [primary, ...isAvailable(backup) ? [backup] : []];
+    const notExhausted = ordered.filter((c) => !isExhausted(c.providerId));
+    return notExhausted.length > 0 ? notExhausted : ordered;
   }
   const gemPct = pct(DEFAULT_PROVIDER);
   const claudePct = pct(FALLBACK_PROVIDER);
   const preferHaiku = gemPct !== null && gemPct >= 80 && (claudePct === null || claudePct < 80);
-  const ordered = (preferHaiku ? [haiku, gemini] : [gemini, haiku]).filter(isAvailable);
-  const notExhausted = ordered.filter((c) => !isExhausted(c.providerId));
-  return notExhausted.length > 0 ? notExhausted : ordered;
+  return (preferHaiku ? [haiku, gemini] : [gemini, haiku]).filter(
+    (c) => isAvailable(c) && !isExhausted(c.providerId)
+  );
 }
 function formatThreadContext(items, maxItems = 6, maxChars = 1600) {
   if (items.length === 0) return null;
@@ -19907,7 +19907,7 @@ function extractRewrittenPrompt(rawOutput) {
     const inner = tagged[1].trim();
     return inner.length > 0 ? inner : null;
   }
-  const fenced = rawOutput.match(/```(?:draft|markdown|md|text)?\n([\s\S]*?)\n```/i);
+  const fenced = rawOutput.trim().match(/^```(?:draft|markdown|md|text)?\n([\s\S]*?)\n```$/i);
   if (fenced) {
     const inner = fenced[1].trim();
     return inner.length > 0 ? inner : null;
@@ -19946,6 +19946,8 @@ var rpcContract = defineRpcContract({
   }
 });
 var REFRAME_TIMEOUT_MS = 45e3;
+var LOOKUP_TIMEOUT_MS = 3e3;
+var TURN_START_TIMEOUT_MS = 15e3;
 var TRANSIENT_RETRY_DELAY_MS = 1500;
 function sleepWithAbort(ms, signal) {
   if (signal.aborted) return Promise.reject(new Error("Reframe cancelled."));
@@ -20014,9 +20016,8 @@ function voicePromptPlugin(room) {
   let warmThread = null;
   let helperQueue = Promise.resolve();
   let cachedPersonalProjectId = null;
-  let usageCache = null;
-  let providersCache = null;
   let warmIdleTimer = null;
+  let disposed = false;
   const projectCache = /* @__PURE__ */ new Map();
   const activeRequests = /* @__PURE__ */ new Map();
   async function deleteThreadQuietly(threadId, stopFirst = false) {
@@ -20036,6 +20037,7 @@ function voicePromptPlugin(room) {
   }
   function scheduleWarmIdleDrop() {
     if (warmIdleTimer) clearTimeout(warmIdleTimer);
+    if (disposed) return;
     warmIdleTimer = setTimeout(() => {
       warmIdleTimer = null;
       void runSerialized(async () => {
@@ -20047,6 +20049,7 @@ function voicePromptPlugin(room) {
     warmIdleTimer.unref?.();
   }
   room.onDispose(async () => {
+    disposed = true;
     if (warmIdleTimer) clearTimeout(warmIdleTimer);
     for (const req of activeRequests.values()) {
       req.aborted = true;
@@ -20066,34 +20069,35 @@ function voicePromptPlugin(room) {
     cachedPersonalProjectId = personal.id;
     return personal.id;
   }
-  async function getAvailableProvidersCached() {
-    const now = Date.now();
-    if (providersCache && providersCache.expiresAt > now) return providersCache.ids;
-    try {
-      const providers = await room.sdk.providers.list();
-      const ids = new Set(providers.filter((p) => p.available).map((p) => p.id));
-      providersCache = { expiresAt: now + USAGE_CACHE_TTL_MS, ids };
-      return ids;
-    } catch (err) {
-      room.log.warn(`provider lookup failed: ${String(err)}`);
-      return null;
-    }
+  function cachedLookup(name, load) {
+    let value = null;
+    let fetchedAt = 0;
+    let inFlight = null;
+    const refresh = () => {
+      inFlight ??= load().then((next) => {
+        value = next;
+        fetchedAt = Date.now();
+      }).catch((err) => room.log.warn(`${name} lookup failed: ${String(err)}`)).finally(() => {
+        inFlight = null;
+      });
+      return inFlight;
+    };
+    return async () => {
+      if (Date.now() - fetchedAt < USAGE_CACHE_TTL_MS) return value;
+      const pending = refresh();
+      if (fetchedAt > 0) return value;
+      await Promise.race([pending, new Promise((resolve) => setTimeout(resolve, LOOKUP_TIMEOUT_MS))]);
+      return value;
+    };
   }
-  async function getUsageLimitsCached() {
-    const now = Date.now();
-    if (usageCache && usageCache.expiresAt > now) return usageCache.data;
-    try {
-      const raw = await room.sdk.system.usageLimits();
-      if (raw && typeof raw === "object") {
-        const data = raw;
-        usageCache = { expiresAt: now + USAGE_CACHE_TTL_MS, data };
-        return data;
-      }
-    } catch (err) {
-      room.log.warn(`usageLimits lookup failed: ${String(err)}`);
-    }
-    return null;
-  }
+  const getReadyProviders = cachedLookup("providerStates", async () => {
+    const res = await room.sdk.system.providerStates();
+    return new Set(res.providers.filter((p) => p.status === "ready").map((p) => p.providerId));
+  });
+  const getUsageLimits = cachedLookup("usageLimits", async () => {
+    const raw = await room.sdk.system.usageLimits();
+    return raw && typeof raw === "object" ? raw : null;
+  });
   async function gatherThreadContext(threadId) {
     if (!threadId) {
       return { threadTitle: null, threadContext: null, threadProjectId: null };
@@ -20257,6 +20261,8 @@ ${manifest.text}`);
       throw new Error("Reframe cancelled.");
     }
     const spawnHelper = async () => {
+      if (disposed) throw new Error("Voice Prompt is unloading.");
+      if (activeReq.aborted) throw new Error("Reframe cancelled.");
       const spawned = await room.sdk.threads.spawn({
         projectId: personalProjectId,
         environment: { type: "project-default" },
@@ -20285,13 +20291,25 @@ ${manifest.text}`);
       activeReq.threadId = threadId;
       warmHit = true;
       try {
-        await room.sdk.threads.send({
+        const [last] = await room.sdk.threads.events.list({ threadId, order: "desc", limit: "1" });
+        const sent = await room.sdk.threads.send({
           threadId,
           mode: "start",
           input: [{ type: "text", text: prompt, mentions: [] }]
         });
-      } catch {
-        await dropWarmThread(false);
+        if (sent.delivery !== "sent") throw new Error("the helper queued the message instead of starting a turn");
+        const started = await room.sdk.threads.events.wait({
+          threadId,
+          afterSeq: last ? String(last.seq) : void 0,
+          type: "turn/started",
+          waitMs: String(TURN_START_TIMEOUT_MS),
+          signal: activeReq.controller.signal
+        });
+        if (!started) throw new Error("the helper did not start a turn");
+      } catch (err) {
+        if (activeReq.aborted) throw new Error("Reframe cancelled.");
+        room.log.warn(`warm helper ${threadId} unusable, spawning a new one: ${String(err)}`);
+        await dropWarmThread(true);
         warmHit = false;
         threadId = await spawnHelper();
       }
@@ -20374,8 +20392,8 @@ ${manifest.text}`);
         const [personalProjectId, threadInfo, usageMap, availableProviders] = await Promise.all([
           resolvePersonalProjectId(),
           gatherThreadContext(threadId),
-          getUsageLimitsCached(),
-          getAvailableProvidersCached()
+          getUsageLimits(),
+          getReadyProviders()
         ]);
         const effectiveProjectId = projectId ?? threadInfo.threadProjectId;
         const projectInfo = await gatherProjectContext(effectiveProjectId);
@@ -20397,7 +20415,7 @@ ${manifest.text}`);
         });
         if (candidates.length === 0) {
           throw new Error(
-            "No helper agent is available: sign in to Antigravity or Claude Code, or set Voice Prompt to fixed mode with a provider you use."
+            "No helper agent is ready: Voice Prompt needs Antigravity or Claude Code signed in and under its usage limit. To use another provider, set the routing mode to fixed."
           );
         }
         const usedThreadContext = Boolean(threadInfo.threadContext);

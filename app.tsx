@@ -2,7 +2,6 @@ import "./app.css";
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import {
   definePluginApp,
-  useRoomContext,
   useComposer,
   useSettings,
   type PluginComposerApi,
@@ -215,19 +214,22 @@ interface ReframeRpcResult {
   warmHit: boolean;
 }
 
-function resolveComposerContext(
-  composer: PluginComposerApi,
-  ctx?: { projectId?: string | null; threadId?: string | null },
-): { projectId: string | null; threadId: string | null } {
-  const scopeProjectId =
-    "projectId" in composer.scope && typeof composer.scope.projectId === "string" ? composer.scope.projectId : null;
-  const scopeThreadId =
-    "threadId" in composer.scope && typeof composer.scope.threadId === "string" ? composer.scope.threadId : null;
-
-  return {
-    projectId: ctx?.projectId ?? composer.selection?.projectId ?? scopeProjectId ?? null,
-    threadId: ctx?.threadId ?? scopeThreadId ?? fallbackThreadIdFromLocation(),
-  };
+// The thread and project this composer writes to. A thread composer leaves the project to the
+// server, which reads it from the thread; a new-thread composer has no thread yet, even when a
+// thread is open in another pane.
+function resolveComposerContext(composer: PluginComposerApi): { projectId: string | null; threadId: string | null } {
+  const scope = composer.scope as PluginComposerApi["scope"] | undefined;
+  switch (scope?.kind) {
+    case "thread":
+    case "queued-message":
+      return { projectId: null, threadId: scope.threadId };
+    case "side-chat":
+      return { projectId: scope.projectId, threadId: scope.childThreadId ?? scope.parentThreadId };
+    case "new-thread":
+      return { projectId: scope.projectId ?? composer.selection?.projectId ?? null, threadId: null };
+    default:
+      return { projectId: composer.selection?.projectId ?? null, threadId: fallbackThreadIdFromLocation() };
+  }
 }
 
 // Single unified reframe flow shared by the action button, Send menu, and + menu.
@@ -280,8 +282,19 @@ async function executeComposerReframe(params: {
     }
 
     if (autoSend) {
-      setComposerState(composer.key, IDLE_STATE);
+      // Keep the run's state until the submit lands, so a failed submit still shows Undo to raw.
+      setComposerState(composer.key, {
+        status: "reframed",
+        source,
+        originalDraft: snapshot,
+        error: null,
+        errorAt: 0,
+        runId,
+        requestId: null,
+        abortController: null,
+      });
       await composer.submit({ experimental_data: { reframed: !result.skipped, source } });
+      if (getComposerState(composer.key).runId === runId) setComposerState(composer.key, IDLE_STATE);
     } else {
       setComposerState(composer.key, {
         status: "reframed",
@@ -367,11 +380,10 @@ function PromptSparkleIcon({ className }: { className?: string }) {
 
 function ReframeActionButton() {
   const composer = useComposer();
-  const roomCtx = useRoomContext();
   const state = useComposerReframeState(composer.key);
   const btnRef = useRef<HTMLButtonElement | null>(null);
 
-  const { projectId, threadId } = resolveComposerContext(composer, roomCtx);
+  const { projectId, threadId } = resolveComposerContext(composer);
 
   useEffect(() => {
     updateComposerMeta(composer.key, projectId, threadId, false);
@@ -394,7 +406,7 @@ function ReframeActionButton() {
   }, [composer.key, projectId, threadId]);
 
   const isBusy = state.status === "reframing";
-  const disabled = composer.isEmpty || composer.isSubmitting || isBusy;
+  const disabled = !composer.text.trim() || composer.isSubmitting || isBusy;
 
   const handleClick = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.preventDefault();
@@ -427,13 +439,12 @@ function ReframeActionButton() {
 
 function VoicePromptBanner() {
   const composer = useComposer();
-  const roomCtx = useRoomContext();
   const { values, isLoading } = useSettings();
   const voiceRewrite = useSyncExternalStore(subscribeVoice, getLatestVoiceRewrite, getLatestVoiceRewrite);
   const state = useComposerReframeState(composer.key);
   const handledVoiceId = useRef<number>(0);
 
-  const { projectId, threadId } = resolveComposerContext(composer, roomCtx);
+  const { projectId, threadId } = resolveComposerContext(composer);
 
   useEffect(() => {
     updateComposerMeta(composer.key, projectId, threadId, false);
@@ -462,7 +473,7 @@ function VoicePromptBanner() {
     return composer.onSubmitted(() => {
       const cur = getComposerState(composer.key);
       // Keep a fresh voice error banner briefly visible even if Voice Mode auto-sent the raw transcript.
-      if (cur.status === "error" && Date.now() - cur.errorAt < VOICE_ERROR_STICKY_MS) {
+      if (cur.status === "error" && cur.source === "voice" && Date.now() - cur.errorAt < VOICE_ERROR_STICKY_MS) {
         return;
       }
       setComposerState(composer.key, IDLE_STATE);
@@ -471,12 +482,12 @@ function VoicePromptBanner() {
 
   useEffect(() => {
     if (composer.isEmpty && state.status !== "reframing") {
-      if (state.status === "error" && Date.now() - state.errorAt < VOICE_ERROR_STICKY_MS) {
+      if (state.status === "error" && state.source === "voice" && Date.now() - state.errorAt < VOICE_ERROR_STICKY_MS) {
         return;
       }
       setComposerState(composer.key, IDLE_STATE);
     }
-  }, [composer.isEmpty, composer.key, state.status, state.errorAt]);
+  }, [composer.isEmpty, composer.key, state.status, state.source, state.errorAt]);
 
   useEffect(() => {
     if (state.status !== "error" || state.source !== "voice") return;
@@ -558,10 +569,8 @@ export default definePluginApp((app) => {
     mount({ signal, pluginId: id }) {
       pluginId = id;
       const originalFetch = window.fetch;
-      const wrappedFetch: typeof window.fetch = async (input, init) => {
-        const url = requestUrl(input);
-        const response = await originalFetch(input, init);
-        if (!response.ok || !isVoiceTranscriptionUrl(url)) {
+      const reframeVoiceResponse = async (response: Response): Promise<Response> => {
+        if (!response.ok) {
           return response;
         }
         if (settingsSnapshot.loaded && !settingsSnapshot.autoReframeVoice) {
@@ -592,7 +601,12 @@ export default definePluginApp((app) => {
         const { composerKey, projectId, threadId } = resolveFocusedVoiceContext();
         // Decouple reframe timeout from Cloudroom's per-poll fetch AbortSignal so short poll timeouts never cancel reframing.
         const controller = new AbortController();
-        const timeoutId = window.setTimeout(() => controller.abort(), VOICE_RPC_TIMEOUT_MS);
+        let timedOut = false;
+        const timeoutId = window.setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+          void callPluginRpc("cancel", { requestId }).catch(() => undefined);
+        }, VOICE_RPC_TIMEOUT_MS);
 
         if (composerKey) {
           setComposerState(composerKey, {
@@ -637,7 +651,11 @@ export default definePluginApp((app) => {
             headers,
           });
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
+          const msg = timedOut
+            ? `no rewrite after ${VOICE_RPC_TIMEOUT_MS / 1000} seconds`
+            : err instanceof Error
+              ? err.message
+              : String(err);
           const wasCancelled = controller.signal.aborted && composerKey !== null && getComposerState(composerKey).runId !== runId;
           if (!wasCancelled) {
             console.warn("[voice-prompt] voice reframe failed, falling back to raw transcript:", err);
@@ -658,6 +676,14 @@ export default definePluginApp((app) => {
         } finally {
           window.clearTimeout(timeoutId);
         }
+      };
+
+      // Non-voice requests go straight through. After unmount this wrapper only passes requests on,
+      // even when another script wrapped fetch on top of it and restore() cannot unhook it.
+      const wrappedFetch: typeof window.fetch = (input, init) => {
+        const url = requestUrl(input);
+        if (signal.aborted || !isVoiceTranscriptionUrl(url)) return originalFetch(input, init);
+        return originalFetch(input, init).then(reframeVoiceResponse);
       };
 
       window.fetch = wrappedFetch;
@@ -682,7 +708,7 @@ export default definePluginApp((app) => {
         id: "reframe-and-send",
         label: "Reframe + Sharpen & Send",
         description: "Rewrites prompt in a separate helper agent before sending",
-        disabled: (c) => c.isEmpty || c.isSubmitting || getComposerState(c.key).status === "reframing",
+        disabled: (c) => !c.text.trim() || c.isSubmitting || getComposerState(c.key).status === "reframing",
         run: ({ composer }) => {
           const { projectId, threadId } = resolveComposerContext(composer);
           return executeComposerReframe({ composer, source: "text", autoSend: true, projectId, threadId });
@@ -694,7 +720,7 @@ export default definePluginApp((app) => {
         id: "reframe-preview",
         label: "Reframe + Sharpen draft (preview)",
         description: "Rewrites prompt in the composer without sending yet",
-        disabled: (c) => c.isEmpty || c.isSubmitting || getComposerState(c.key).status === "reframing",
+        disabled: (c) => !c.text.trim() || c.isSubmitting || getComposerState(c.key).status === "reframing",
         run: ({ composer }) => {
           const { projectId, threadId } = resolveComposerContext(composer);
           return executeComposerReframe({ composer, source: "text", autoSend: false, projectId, threadId });

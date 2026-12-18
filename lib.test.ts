@@ -197,3 +197,19 @@ test("selectHelperCandidates only tries signed-in providers", () => {
   });
   assert.deepEqual(fixed.map((c) => `${c.providerId}/${c.model}`), ["codex/gpt-6-luna", `${FALLBACK_PROVIDER}/${FALLBACK_MODEL}`]);
 });
+
+test("auto mode skips providers at their limit or signed out, and Haiku follows the reasoning setting", () => {
+  const full = { status: "ok", windows: [{ label: "Weekly limit", usedPercent: 100 }] };
+  const opts = { routingMode: "auto" as const, providerId: DEFAULT_PROVIDER, model: DEFAULT_MODEL, reasoningLevel: "medium" };
+  assert.deepEqual(selectHelperCandidates({ [DEFAULT_PROVIDER]: full, [FALLBACK_PROVIDER]: full }, opts), []);
+  assert.deepEqual(
+    selectHelperCandidates({ [DEFAULT_PROVIDER]: { status: "unauthenticated" } }, opts).map((c) => `${c.providerId}/${c.reasoningLevel}`),
+    [`${FALLBACK_PROVIDER}/medium`],
+  );
+});
+
+test("extractRewrittenPrompt keeps a code block that sits inside an untagged prompt", () => {
+  const reply = "Fix the parser.\n\n```ts\nparse(x)\n```\n\nThen run the tests.";
+  assert.equal(extractRewrittenPrompt(reply), reply);
+  assert.equal(extractRewrittenPrompt("```markdown\nWhole reply.\n```"), "Whole reply.");
+});
