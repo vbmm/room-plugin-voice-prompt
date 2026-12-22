@@ -73,7 +73,6 @@ export interface ComposerSnapshotLike {
 
 export interface DomComposerCandidate {
   readonly composerKey: string | null;
-  readonly hasThreadAttr: boolean;
   readonly domThreadId: string | null;
   readonly voiceActive: boolean;
   readonly transcribing: boolean;
@@ -181,13 +180,12 @@ function candidateContextFromDom(
 }
 
 function pickBestDomCandidate(
-  candidates: readonly DomComposerCandidate[],
+  candidates: readonly [DomComposerCandidate, ...DomComposerCandidate[]],
   mountedByKey: ReadonlyMap<string, ComposerSnapshotLike>,
   activeJobComposerKeys?: ReadonlySet<string>,
-): DomComposerCandidate | null {
-  if (candidates.length === 0) return null;
-  if (candidates.length === 1) return candidates[0];
+): DomComposerCandidate {
   let best = candidates[0];
+  if (candidates.length === 1) return best;
   let bestScore = -1;
   let bestSeq = -1;
   for (const c of candidates) {
@@ -217,48 +215,18 @@ export function resolveVoiceTargetContext(params: {
 
   const voiceActive = domCandidates.filter((c) => c.voiceActive);
   if (voiceActive.length > 0) {
-    const chosen = pickBestDomCandidate(voiceActive, mountedByKey, activeJobComposerKeys)!;
+    const chosen = pickBestDomCandidate(
+      [voiceActive[0], ...voiceActive.slice(1)],
+      mountedByKey,
+      activeJobComposerKeys,
+    );
     return candidateContextFromDom(chosen, mountedByKey);
   }
 
-  const focused = domCandidates.filter((c) => c.hasFocus);
-  if (focused.length > 0) {
-    const chosen = pickBestDomCandidate(focused, mountedByKey, activeJobComposerKeys)!;
-    return candidateContextFromDom(chosen, mountedByKey);
-  }
-
-  const inFocusedPane = domCandidates.filter((c) => c.inFocusedPane);
-  if (inFocusedPane.length > 0) {
-    const chosen = pickBestDomCandidate(inFocusedPane, mountedByKey, activeJobComposerKeys)!;
-    return candidateContextFromDom(chosen, mountedByKey);
-  }
-
+  // When PromptBox forms are mounted in the DOM but none is voice-active (for example an unbound
+  // background retry or post-reload recovery), never guess from the currently focused thread.
   if (domCandidates.length > 0) {
-    let bestConnected: DomComposerCandidate | null = null;
-    let bestSeq = 0;
-    for (const c of domCandidates) {
-      if (!c.composerKey) continue;
-      const meta = mountedByKey.get(c.composerKey);
-      if (meta && meta.lastActiveSeq > bestSeq) {
-        bestConnected = c;
-        bestSeq = meta.lastActiveSeq;
-      }
-    }
-    if (bestConnected) {
-      return candidateContextFromDom(bestConnected, mountedByKey);
-    }
-    const matchingUrl = urlThreadId
-      ? domCandidates.find((c) => {
-          const meta = c.composerKey ? mountedByKey.get(c.composerKey) : null;
-          return (meta?.threadId ?? c.domThreadId) === urlThreadId;
-        })
-      : null;
-    if (matchingUrl) {
-      return candidateContextFromDom(matchingUrl, mountedByKey);
-    }
-    if (domCandidates.length === 1) {
-      return candidateContextFromDom(domCandidates[0], mountedByKey);
-    }
+    return { composerKey: null, projectId: null, threadId: null };
   }
 
   let bestMounted: ComposerSnapshotLike | null = null;

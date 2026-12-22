@@ -304,7 +304,7 @@ test("canReuseWarmHelper requires identical non-null targetThreadId and targetPr
   );
 });
 
-test("resolveVoiceTargetContext prioritizes voice-active DOM composer and never borrows URL thread for new-thread", () => {
+test("resolveVoiceTargetContext prioritizes voice-active DOM composer and never borrows unrelated focused thread", () => {
   const mounted = new Map([
     ["thread/thr_A", { key: "thread/thr_A", projectId: null, threadId: "thr_A", lastActiveSeq: 10 }],
     ["new-thread/proj_X", { key: "new-thread/proj_X", projectId: "proj_X", threadId: null, lastActiveSeq: 2 }],
@@ -313,8 +313,8 @@ test("resolveVoiceTargetContext prioritizes voice-active DOM composer and never 
   assert.deepEqual(
     resolveVoiceTargetContext({
       domCandidates: [
-        { composerKey: "thread/thr_A", hasThreadAttr: true, domThreadId: "thr_A", voiceActive: false, transcribing: false, hasFocus: true, inFocusedPane: true },
-        { composerKey: "new-thread/proj_X", hasThreadAttr: true, domThreadId: null, voiceActive: true, transcribing: true, hasFocus: false, inFocusedPane: false },
+        { composerKey: "thread/thr_A", domThreadId: "thr_A", voiceActive: false, transcribing: false, hasFocus: true, inFocusedPane: true },
+        { composerKey: "new-thread/proj_X", domThreadId: null, voiceActive: true, transcribing: true, hasFocus: false, inFocusedPane: false },
       ],
       mountedByKey: mounted,
       urlThreadId: "thr_A",
@@ -322,11 +322,10 @@ test("resolveVoiceTargetContext prioritizes voice-active DOM composer and never 
     { composerKey: "new-thread/proj_X", projectId: "proj_X", threadId: null },
   );
 
-  // Unregistered new-thread form (data-composer-thread="") still never borrows urlThreadId.
   assert.deepEqual(
     resolveVoiceTargetContext({
       domCandidates: [
-        { composerKey: "new-thread/proj_unmounted", hasThreadAttr: true, domThreadId: null, voiceActive: true, transcribing: true, hasFocus: false, inFocusedPane: true },
+        { composerKey: "new-thread/proj_unmounted", domThreadId: null, voiceActive: true, transcribing: true, hasFocus: false, inFocusedPane: true },
       ],
       mountedByKey: new Map(),
       urlThreadId: "thr_A",
@@ -334,7 +333,20 @@ test("resolveVoiceTargetContext prioritizes voice-active DOM composer and never 
     { composerKey: "new-thread/proj_unmounted", projectId: null, threadId: null },
   );
 
-  // When two panes merely mounted (lastActiveSeq === 0) without voice-active or focus, prefer the URL's thread.
+  // When DOM composers exist but none is voice-active (e.g. unbound retry after reload), return empty context instead of guessing the focused thread.
+  assert.deepEqual(
+    resolveVoiceTargetContext({
+      domCandidates: [
+        { composerKey: "thread/thr_B", domThreadId: "thr_B", voiceActive: false, transcribing: false, hasFocus: true, inFocusedPane: true },
+      ],
+      mountedByKey: new Map([
+        ["thread/thr_B", { key: "thread/thr_B", projectId: null, threadId: "thr_B", lastActiveSeq: 5 }],
+      ]),
+      urlThreadId: "thr_B",
+    }),
+    { composerKey: null, projectId: null, threadId: null },
+  );
+
   const untouched = new Map([
     ["thread/thr_B", { key: "thread/thr_B", projectId: null, threadId: "thr_B", lastActiveSeq: 0 }],
     ["thread/thr_A", { key: "thread/thr_A", projectId: null, threadId: "thr_A", lastActiveSeq: 0 }],

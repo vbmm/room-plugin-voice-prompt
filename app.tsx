@@ -67,6 +67,7 @@ const VOICE_RPC_TIMEOUT_MS = 55_000;
 const VOICE_ERROR_STICKY_MS = 10_000;
 const VOICE_BINDING_TTL_MS = 15 * 60_000;
 const VOICE_BINDING_MAX_ENTRIES = 64;
+const VOICE_REWRITE_MAX_ENTRIES = 32;
 
 let activeSeq = 0;
 const composerMetaByKey = new Map<string, ComposerMeta>();
@@ -129,28 +130,22 @@ function readDomComposerCandidates(): DomComposerCandidate[] {
     return [];
   }
   const activeEl = document.activeElement ?? null;
-  const nodes = Array.from(document.querySelectorAll("[data-promptbox]"));
   const candidates: DomComposerCandidate[] = [];
-  for (const node of nodes) {
-    const el = node as Element;
-    const rawKey = typeof el.getAttribute === "function" ? el.getAttribute("data-composer-key") : null;
+  for (const el of Array.from(document.querySelectorAll("[data-promptbox]"))) {
+    const rawKey = el.getAttribute("data-composer-key");
     const composerKey = rawKey && rawKey.trim() ? rawKey.trim() : null;
-    const hasThreadAttr = typeof el.hasAttribute === "function" && el.hasAttribute("data-composer-thread");
-    const rawThread = typeof el.getAttribute === "function" ? el.getAttribute("data-composer-thread") : null;
+    const rawThread = el.getAttribute("data-composer-thread");
     const domThreadId = rawThread && rawThread.trim() ? rawThread.trim() : null;
-    const voiceActive = typeof el.hasAttribute === "function" && el.hasAttribute("data-promptbox-voice-active");
+    const voiceActive = el.hasAttribute("data-promptbox-voice-active");
     const transcribing =
       voiceActive &&
-      typeof el.querySelector === "function" &&
       el.querySelector('[aria-label="Cancel transcription"], [aria-label="Transcribing voice input"]') !== null;
-    const hasFocus = activeEl !== null && typeof el.contains === "function" && el.contains(activeEl);
-    const pane = typeof el.closest === "function" ? el.closest("[data-split-pane-id]") : null;
-    const inFocusedPane =
-      pane !== null && typeof pane.getAttribute === "function" && pane.getAttribute("data-focused") === "true";
+    const hasFocus = activeEl !== null && el.contains(activeEl);
+    const pane = el.closest("[data-split-pane-id]");
+    const inFocusedPane = pane !== null && pane.getAttribute("data-focused") === "true";
 
     candidates.push({
       composerKey,
-      hasThreadAttr,
       domThreadId,
       voiceActive,
       transcribing,
@@ -180,7 +175,7 @@ function emitVoiceRewrite(composerKey: string | null, rawText: string, rewritten
   const record: VoiceRewriteRecord = { id: nextVoiceId++, composerKey, rawText, rewrittenText, at: now };
   if (composerKey) {
     voiceRewritesByComposer.set(composerKey, record);
-    if (voiceRewritesByComposer.size > 32) {
+    if (voiceRewritesByComposer.size > VOICE_REWRITE_MAX_ENTRIES) {
       for (const [k, v] of voiceRewritesByComposer) {
         if (now - v.at > VOICE_FRESHNESS_MS * 2) voiceRewritesByComposer.delete(k);
       }
@@ -197,7 +192,10 @@ const subscribeVoice = (listener: () => void) => {
 };
 
 function getVoiceRewriteForComposer(key: string): VoiceRewriteRecord | null {
-  return voiceRewritesByComposer.get(key) ?? unscopedVoiceRewrite;
+  const scoped = voiceRewritesByComposer.get(key) ?? null;
+  if (!unscopedVoiceRewrite) return scoped;
+  if (!scoped) return unscopedVoiceRewrite;
+  return unscopedVoiceRewrite.id > scoped.id ? unscopedVoiceRewrite : scoped;
 }
 
 let nextRunId = 1;
@@ -891,8 +889,14 @@ export default definePluginApp((app) => {
           }
         }
 
-        return originalFetch(input, init).then((response) =>
-          reframeVoiceResponse(response, { capturedContext, jobId, isJobCreation }),
+        return originalFetch(input, init).then(
+          (response) => reframeVoiceResponse(response, { capturedContext, jobId, isJobCreation }),
+          (err) => {
+            if (jobId && (init?.signal?.aborted || (err instanceof Error && err.name === "AbortError"))) {
+              voiceContextByJobId.delete(jobId);
+            }
+            throw err;
+          },
         );
       };
 

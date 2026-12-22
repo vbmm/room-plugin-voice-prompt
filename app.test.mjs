@@ -293,6 +293,74 @@ test("concurrent transcription jobs in two threads stay bound to their own threa
   unmountAll();
 });
 
+test("clientId retry binding preserves originating thread after job failure and thread switch", async () => {
+  unmountAll();
+  rpcBodies.length = 0;
+
+  window.location.pathname = "/threads/thr_retry_A";
+  domForms = [makeForm({ key: "thread/thr_retry_A", thread: "thr_retry_A", voiceActive: true, transcribing: true })];
+  jobResponses.set("__nextPostJobId", "job_fail_1");
+  jobResponses.set("job_fail_1", { id: "job_fail_1", status: "failed", error: { message: "timeout" } });
+
+  const firstForm = new FormData();
+  firstForm.set("clientId", "42");
+  await window.fetch("/api/v1/system/voice-transcription/jobs", { method: "POST", body: firstForm });
+  await window.fetch("/api/v1/system/voice-transcription/jobs/job_fail_1");
+
+  // User switches to Thread B, then clicks Retry from toast (no composer is voice-active).
+  window.location.pathname = "/threads/thr_retry_B";
+  domForms = [makeForm({ key: "thread/thr_retry_B", thread: "thr_retry_B", hasFocus: true, focusedPane: true })];
+  jobResponses.set("__nextPostJobId", "job_retry_2");
+  jobResponses.set("job_retry_2", { id: "job_retry_2", status: "completed", text: "retried voice message from thread A" });
+
+  const retryForm = new FormData();
+  retryForm.set("clientId", "42-1797949000");
+  await window.fetch("/api/v1/system/voice-transcription/jobs", { method: "POST", body: retryForm });
+  await window.fetch("/api/v1/system/voice-transcription/jobs/job_retry_2");
+
+  assert.equal(rpcBodies.length, 1);
+  assert.equal(rpcBodies[0].threadId, "thr_retry_A");
+  unmountAll();
+});
+
+test("unbound background retry or post-reload poll never borrows the currently focused thread", async () => {
+  unmountAll();
+  rpcBodies.length = 0;
+
+  window.location.pathname = "/threads/thr_other_B";
+  domForms = [makeForm({ key: "thread/thr_other_B", thread: "thr_other_B", hasFocus: true, focusedPane: true })];
+  jobResponses.set("job_unbound_1", { id: "job_unbound_1", status: "completed", text: "recovered voice transcript after reload" });
+
+  await window.fetch("/api/v1/system/voice-transcription/jobs/job_unbound_1");
+
+  assert.equal(rpcBodies.length, 1);
+  assert.equal(rpcBodies[0].threadId, null);
+  assert.equal(rpcBodies[0].projectId, null);
+  unmountAll();
+});
+
+test("single-POST __cloud/transcribe captures originating thread before thread switch", async () => {
+  unmountAll();
+  rpcBodies.length = 0;
+
+  window.location.pathname = "/threads/thr_single_A";
+  domForms = [makeForm({ key: "thread/thr_single_A", thread: "thr_single_A", voiceActive: true, transcribing: true })];
+
+  const singleForm = new FormData();
+  singleForm.set("file", new Blob(["audio"]), "voice.webm");
+  const pending = window.fetch("/__cloud/transcribe", { method: "POST", body: singleForm });
+
+  // Switch threads immediately while single-POST is still in flight.
+  window.location.pathname = "/threads/thr_single_B";
+  domForms = [makeForm({ key: "thread/thr_single_B", thread: "thr_single_B", hasFocus: true, focusedPane: true })];
+
+  await pending;
+
+  assert.equal(rpcBodies.length, 1);
+  assert.equal(rpcBodies[0].threadId, "thr_single_A");
+  unmountAll();
+});
+
 test("unmounting a banner-only composer does not leave a zombie thread entry", async () => {
   unmountAll();
   rpcBodies.length = 0;
