@@ -9,7 +9,7 @@ Speak your request, and Voice Prompt turns the transcript into a prompt the codi
 
 ## How it works
 
-A hidden helper agent receives your words, the current thread's last few messages, and a short summary of the project: up to 20 file names and excerpts of `AGENTS.md` or `README.md` and `package.json`. Dot files such as `.env` are skipped. The helper is told not to use tools or run the task, and the plugin deletes its thread after 8 rewrites or 10 idle minutes.
+A hidden helper agent receives your words, the current thread's last few messages, and a short summary of the project: up to 20 file names and excerpts of `AGENTS.md` or `README.md` and `package.json`. Dot files such as `.env` are skipped. The helper is told not to use tools or run the task, and is isolated per target thread (reused for up to 8 rewrites in the same thread, and deleted on thread switch, new-thread prompts, or 10 idle minutes).
 
 ## Requirements
 

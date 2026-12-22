@@ -14,13 +14,16 @@ import {
   WARM_IDLE_TTL_MS,
   WARM_MAX_TURNS,
   type HelperCandidate,
+  type HelperIsolationScope,
   type ProviderUsageEntryLike,
   buildReframePrompt,
+  canReuseWarmHelper,
   extractRewrittenPrompt,
   filterProjectFiles,
   formatThreadContext,
   isIgnoredProjectEntry,
   isTransientHelperError,
+  resolveEffectiveProjectId,
   shouldAutoReframeVoice,
   selectHelperCandidates,
 } from "./lib";
@@ -79,6 +82,8 @@ interface WarmThreadState {
   providerId: string;
   model: string;
   reasoningLevel: string;
+  targetThreadId: string;
+  targetProjectId: string | null;
   turnsUsed: number;
   lastUsedAt: number;
 }
@@ -252,13 +257,14 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
     return raw && typeof raw === "object" ? (raw as unknown as Record<string, ProviderUsageEntryLike>) : null;
   });
 
-  async function gatherThreadContext(threadId: string | null | undefined): Promise<{
+  async function gatherThreadContext(threadId: string | null): Promise<{
+    found: boolean;
     threadTitle: string | null;
     threadContext: string | null;
     threadProjectId: string | null;
   }> {
     if (!threadId) {
-      return { threadTitle: null, threadContext: null, threadProjectId: null };
+      return { found: false, threadTitle: null, threadContext: null, threadProjectId: null };
     }
     const [threadRes, outlineRes] = await Promise.all([
       room.sdk.threads.get({ threadId }).catch(() => null),
@@ -267,7 +273,7 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
     const threadTitle = threadRes?.title ?? null;
     const threadProjectId = threadRes?.projectId ?? null;
     const threadContext = outlineRes ? formatThreadContext(outlineRes.items, 6, 1_600) : null;
-    return { threadTitle, threadContext, threadProjectId };
+    return { found: threadRes != null, threadTitle, threadContext, threadProjectId };
   }
 
   async function readSnippetFile(projectId: string, path: string, maxChars: number): Promise<string | null> {
@@ -344,11 +350,14 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
     }
   }
 
-  async function gatherProjectContext(projectId: string | null | undefined): Promise<{
+  async function gatherProjectContext(
+    projectId: string | null,
+    personalProjectId: string,
+  ): Promise<{
     projectName: string | null;
     projectSummary: string | null;
   }> {
-    if (!projectId || projectId === cachedPersonalProjectId) {
+    if (!projectId || projectId === personalProjectId) {
       return { projectName: null, projectSummary: null };
     }
     const now = Date.now();
@@ -358,8 +367,11 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
     }
 
     const project = await room.sdk.projects.get({ projectId }).catch(() => null);
-    const projectName = project?.name ?? null;
-    const localRoot = await resolveLocalProjectRoot(project?.sources);
+    if (!project || project.kind === "personal") {
+      return { projectName: null, projectSummary: null };
+    }
+    const projectName = project.name ?? null;
+    const localRoot = await resolveLocalProjectRoot(project.sources);
 
     let topFiles: string[] = [];
     let agentsMd: string | null = null;
@@ -428,19 +440,14 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
   async function runWithCandidate(params: {
     personalProjectId: string;
     candidate: HelperCandidate;
+    scope: HelperIsolationScope;
     prompt: string;
     activeReq: ActiveRequest;
   }): Promise<{ rewritten: string; warmHit: boolean }> {
-    const { personalProjectId, candidate, prompt, activeReq } = params;
+    const { personalProjectId, candidate, scope, prompt, activeReq } = params;
     const now = Date.now();
 
-    const canReuseWarm =
-      warmThread !== null &&
-      warmThread.providerId === candidate.providerId &&
-      warmThread.model === candidate.model &&
-      warmThread.reasoningLevel === candidate.reasoningLevel &&
-      warmThread.turnsUsed < WARM_MAX_TURNS &&
-      now - warmThread.lastUsedAt < WARM_IDLE_TTL_MS;
+    const canReuseWarm = canReuseWarmHelper(warmThread, candidate, scope, now);
 
     if (warmThread && !canReuseWarm) {
       await dropWarmThread(false);
@@ -464,14 +471,18 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
         visibility: "hidden",
       });
       activeReq.threadId = spawned.id;
-      warmThread = {
-        threadId: spawned.id,
-        providerId: candidate.providerId,
-        model: candidate.model,
-        reasoningLevel: candidate.reasoningLevel,
-        turnsUsed: 0,
-        lastUsedAt: Date.now(),
-      };
+      if (scope.targetThreadId !== null) {
+        warmThread = {
+          threadId: spawned.id,
+          providerId: candidate.providerId,
+          model: candidate.model,
+          reasoningLevel: candidate.reasoningLevel,
+          targetThreadId: scope.targetThreadId,
+          targetProjectId: scope.targetProjectId,
+          turnsUsed: 0,
+          lastUsedAt: Date.now(),
+        };
+      }
       return spawned.id;
     };
 
@@ -541,6 +552,8 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
         } else {
           scheduleWarmIdleDrop();
         }
+      } else {
+        await deleteThreadQuietly(threadId, false);
       }
       return { rewritten, warmHit };
     } catch (err) {
@@ -605,16 +618,29 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
       };
       activeRequests.set(reqKey, activeReq);
 
+      const targetThreadId = typeof threadId === "string" && threadId.trim() ? threadId.trim() : null;
+      const requestedProjectId = typeof projectId === "string" && projectId.trim() ? projectId.trim() : null;
+
       try {
         const [personalProjectId, threadInfo, usageMap, availableProviders] = await Promise.all([
           resolvePersonalProjectId(),
-          gatherThreadContext(threadId),
+          gatherThreadContext(targetThreadId),
           getUsageLimits(),
           getReadyProviders(),
         ]);
 
-        const effectiveProjectId = projectId ?? threadInfo.threadProjectId;
-        const projectInfo = await gatherProjectContext(effectiveProjectId);
+        const effectiveProjectId = resolveEffectiveProjectId({
+          targetThreadId,
+          requestedProjectId,
+          threadFound: threadInfo.found,
+          threadProjectId: threadInfo.threadProjectId,
+          personalProjectId,
+        });
+        const projectInfo = await gatherProjectContext(effectiveProjectId, personalProjectId);
+        const scope: HelperIsolationScope = {
+          targetThreadId,
+          targetProjectId: effectiveProjectId,
+        };
 
         const prompt = buildReframePrompt({
           rawText: text,
@@ -651,6 +677,7 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
                 const { rewritten, warmHit } = await runWithCandidate({
                   personalProjectId,
                   candidate,
+                  scope,
                   prompt,
                   activeReq,
                 });

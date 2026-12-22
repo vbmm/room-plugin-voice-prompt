@@ -1,11 +1,11 @@
 {
   "sdkMajor": 0,
-  "sdkVersion": "0.6.59",
+  "sdkVersion": "0.6.63",
   "artifactFormatVersion": 1,
   "pluginId": "voice-prompt",
   "pluginVersion": "0.6.0",
   "builtWith": {
-    "roomVersion": "208.0.0",
-    "pluginSdkVersion": "0.6.59"
+    "roomVersion": "216.0.0",
+    "pluginSdkVersion": "0.6.63"
   }
 }

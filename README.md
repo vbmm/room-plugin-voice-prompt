@@ -75,7 +75,7 @@ The helper agent receives:
 
 The plugin skips dot files such as `.env`, lock files, and binary assets. The helper is told not to use tools or run the task. It is a normal agent thread with your provider's default permissions, so this is an instruction, not a sandbox. It runs on your own provider account, like any other thread, so its usage counts against your plan.
 
-The helper thread is hidden. The plugin reuses it for up to 8 rewrites, then deletes it. It also deletes the thread after 10 idle minutes, on any error, and when the plugin unloads.
+The helper thread is hidden and isolated per target thread. The plugin reuses it for up to 8 rewrites within the same thread, then deletes it. Switching threads, starting a new thread, waiting 10 idle minutes, hitting an error, or unloading the plugin deletes it immediately.
 
 ## How it works
 

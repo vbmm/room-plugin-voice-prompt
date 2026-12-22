@@ -19743,6 +19743,23 @@ var WARM_MAX_TURNS = 8;
 var WARM_IDLE_TTL_MS = 10 * 6e4;
 var PROJECT_CACHE_TTL_MS = 6e4;
 var USAGE_CACHE_TTL_MS = 3e4;
+function resolveEffectiveProjectId(params) {
+  const raw = params.targetThreadId ? params.threadFound ? params.threadProjectId : null : params.requestedProjectId;
+  if (!raw || raw === params.personalProjectId) return null;
+  return raw;
+}
+function canReuseWarmHelper(warm, candidate, scope, now) {
+  if (!warm) return false;
+  if (!scope.targetThreadId) return false;
+  if (warm.targetThreadId !== scope.targetThreadId) return false;
+  if (warm.targetProjectId !== scope.targetProjectId) return false;
+  if (warm.providerId !== candidate.providerId) return false;
+  if (warm.model !== candidate.model) return false;
+  if (warm.reasoningLevel !== candidate.reasoningLevel) return false;
+  if (warm.turnsUsed >= WARM_MAX_TURNS) return false;
+  if (now - warm.lastUsedAt >= WARM_IDLE_TTL_MS) return false;
+  return true;
+}
 function countWords(text) {
   const trimmed = text.trim();
   if (!trimmed) return 0;
@@ -20100,7 +20117,7 @@ function voicePromptPlugin(room) {
   });
   async function gatherThreadContext(threadId) {
     if (!threadId) {
-      return { threadTitle: null, threadContext: null, threadProjectId: null };
+      return { found: false, threadTitle: null, threadContext: null, threadProjectId: null };
     }
     const [threadRes, outlineRes] = await Promise.all([
       room.sdk.threads.get({ threadId }).catch(() => null),
@@ -20109,7 +20126,7 @@ function voicePromptPlugin(room) {
     const threadTitle = threadRes?.title ?? null;
     const threadProjectId = threadRes?.projectId ?? null;
     const threadContext = outlineRes ? formatThreadContext(outlineRes.items, 6, 1600) : null;
-    return { threadTitle, threadContext, threadProjectId };
+    return { found: threadRes != null, threadTitle, threadContext, threadProjectId };
   }
   async function readSnippetFile(projectId, path, maxChars) {
     try {
@@ -20176,8 +20193,8 @@ function voicePromptPlugin(room) {
       return [];
     }
   }
-  async function gatherProjectContext(projectId) {
-    if (!projectId || projectId === cachedPersonalProjectId) {
+  async function gatherProjectContext(projectId, personalProjectId) {
+    if (!projectId || projectId === personalProjectId) {
       return { projectName: null, projectSummary: null };
     }
     const now = Date.now();
@@ -20186,8 +20203,11 @@ function voicePromptPlugin(room) {
       return { projectName: cached2.projectName, projectSummary: cached2.projectSummary };
     }
     const project = await room.sdk.projects.get({ projectId }).catch(() => null);
-    const projectName = project?.name ?? null;
-    const localRoot = await resolveLocalProjectRoot(project?.sources);
+    if (!project || project.kind === "personal") {
+      return { projectName: null, projectSummary: null };
+    }
+    const projectName = project.name ?? null;
+    const localRoot = await resolveLocalProjectRoot(project.sources);
     let topFiles = [];
     let agentsMd = null;
     let readmeMd = null;
@@ -20251,9 +20271,9 @@ ${manifest.text}`);
     }
   }
   async function runWithCandidate(params) {
-    const { personalProjectId, candidate, prompt, activeReq } = params;
+    const { personalProjectId, candidate, scope, prompt, activeReq } = params;
     const now = Date.now();
-    const canReuseWarm = warmThread !== null && warmThread.providerId === candidate.providerId && warmThread.model === candidate.model && warmThread.reasoningLevel === candidate.reasoningLevel && warmThread.turnsUsed < WARM_MAX_TURNS && now - warmThread.lastUsedAt < WARM_IDLE_TTL_MS;
+    const canReuseWarm = canReuseWarmHelper(warmThread, candidate, scope, now);
     if (warmThread && !canReuseWarm) {
       await dropWarmThread(false);
     }
@@ -20274,14 +20294,18 @@ ${manifest.text}`);
         visibility: "hidden"
       });
       activeReq.threadId = spawned.id;
-      warmThread = {
-        threadId: spawned.id,
-        providerId: candidate.providerId,
-        model: candidate.model,
-        reasoningLevel: candidate.reasoningLevel,
-        turnsUsed: 0,
-        lastUsedAt: Date.now()
-      };
+      if (scope.targetThreadId !== null) {
+        warmThread = {
+          threadId: spawned.id,
+          providerId: candidate.providerId,
+          model: candidate.model,
+          reasoningLevel: candidate.reasoningLevel,
+          targetThreadId: scope.targetThreadId,
+          targetProjectId: scope.targetProjectId,
+          turnsUsed: 0,
+          lastUsedAt: Date.now()
+        };
+      }
       return spawned.id;
     };
     let threadId;
@@ -20342,6 +20366,8 @@ ${manifest.text}`);
         } else {
           scheduleWarmIdleDrop();
         }
+      } else {
+        await deleteThreadQuietly(threadId, false);
       }
       return { rewritten, warmHit };
     } catch (err) {
@@ -20391,15 +20417,27 @@ ${manifest.text}`);
         controller: new AbortController()
       };
       activeRequests.set(reqKey, activeReq);
+      const targetThreadId = typeof threadId === "string" && threadId.trim() ? threadId.trim() : null;
+      const requestedProjectId = typeof projectId === "string" && projectId.trim() ? projectId.trim() : null;
       try {
         const [personalProjectId, threadInfo, usageMap, availableProviders] = await Promise.all([
           resolvePersonalProjectId(),
-          gatherThreadContext(threadId),
+          gatherThreadContext(targetThreadId),
           getUsageLimits(),
           getReadyProviders()
         ]);
-        const effectiveProjectId = projectId ?? threadInfo.threadProjectId;
-        const projectInfo = await gatherProjectContext(effectiveProjectId);
+        const effectiveProjectId = resolveEffectiveProjectId({
+          targetThreadId,
+          requestedProjectId,
+          threadFound: threadInfo.found,
+          threadProjectId: threadInfo.threadProjectId,
+          personalProjectId
+        });
+        const projectInfo = await gatherProjectContext(effectiveProjectId, personalProjectId);
+        const scope = {
+          targetThreadId,
+          targetProjectId: effectiveProjectId
+        };
         const prompt = buildReframePrompt({
           rawText: text,
           source,
@@ -20432,6 +20470,7 @@ ${manifest.text}`);
                 const { rewritten, warmHit } = await runWithCandidate({
                   personalProjectId,
                   candidate,
+                  scope,
                   prompt,
                   activeReq
                 });

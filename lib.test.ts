@@ -5,18 +5,27 @@ import {
   DEFAULT_PROVIDER,
   FALLBACK_MODEL,
   FALLBACK_PROVIDER,
+  WARM_IDLE_TTL_MS,
+  WARM_MAX_TURNS,
   applyReframedText,
   buildReframePrompt,
+  canReuseWarmHelper,
   countWords,
   draftContainsTranscript,
+  extractCloudTranscribeChunkKey,
   extractRewrittenPrompt,
+  extractVoiceJobId,
+  extractVoiceRecordingKey,
   extractVoiceTranscript,
   filterProjectFiles,
   formatThreadContext,
   isIgnoredProjectEntry,
   isTransientHelperError,
+  isVoiceJobCreationUrl,
   isVoiceTranscriptionUrl,
   maxApplicableUsagePercent,
+  resolveEffectiveProjectId,
+  resolveVoiceTargetContext,
   selectHelperCandidates,
   shouldAutoReframeVoice,
   startsWithCommand,
@@ -212,4 +221,130 @@ test("extractRewrittenPrompt keeps a code block that sits inside an untagged pro
   const reply = "Fix the parser.\n\n```ts\nparse(x)\n```\n\nThen run the tests.";
   assert.equal(extractRewrittenPrompt(reply), reply);
   assert.equal(extractRewrittenPrompt("```markdown\nWhole reply.\n```"), "Whole reply.");
+});
+
+test("voice URL and recording key parsers identify jobs, chunks, and retries", () => {
+  assert.equal(isVoiceJobCreationUrl("/api/v1/system/voice-transcription/jobs"), true);
+  assert.equal(isVoiceJobCreationUrl("/api/v1/system/voice-transcription/jobs?x=1"), true);
+  assert.equal(isVoiceJobCreationUrl("/api/v1/system/voice-transcription/jobs/job_1"), false);
+  assert.equal(extractVoiceJobId("/api/v1/system/voice-transcription/jobs/job_123"), "job_123");
+  assert.equal(extractVoiceJobId("https://host.run/api/v1/system/voice-transcription/jobs/job_42?a=1"), "job_42");
+  assert.equal(extractVoiceJobId("/api/v1/system/voice-transcription/jobs"), null);
+  assert.equal(extractCloudTranscribeChunkKey("/__cloud/transcribe?key=abc&part=0"), "abc");
+  assert.equal(extractCloudTranscribeChunkKey("/__cloud/transcribe"), null);
+  assert.equal(extractVoiceRecordingKey("42"), "42");
+  assert.equal(extractVoiceRecordingKey("42-1797947962"), "42");
+  assert.equal(extractVoiceRecordingKey(""), null);
+});
+
+test("resolveEffectiveProjectId prefers the target thread's authoritative project and strips Personal", () => {
+  assert.equal(
+    resolveEffectiveProjectId({
+      targetThreadId: "thr_1",
+      requestedProjectId: "proj_other",
+      threadFound: true,
+      threadProjectId: "proj_real",
+      personalProjectId: "proj_personal",
+    }),
+    "proj_real",
+  );
+  assert.equal(
+    resolveEffectiveProjectId({
+      targetThreadId: "thr_p",
+      requestedProjectId: "proj_other",
+      threadFound: true,
+      threadProjectId: "proj_personal",
+      personalProjectId: "proj_personal",
+    }),
+    null,
+  );
+  assert.equal(
+    resolveEffectiveProjectId({
+      targetThreadId: "thr_missing",
+      requestedProjectId: "proj_other",
+      threadFound: false,
+      threadProjectId: null,
+      personalProjectId: "proj_personal",
+    }),
+    null,
+  );
+  assert.equal(
+    resolveEffectiveProjectId({
+      targetThreadId: null,
+      requestedProjectId: "proj_new",
+      threadFound: false,
+      threadProjectId: null,
+      personalProjectId: "proj_personal",
+    }),
+    "proj_new",
+  );
+});
+
+test("canReuseWarmHelper requires identical non-null targetThreadId and targetProjectId", () => {
+  const now = 1_000_000;
+  const candidate = { providerId: DEFAULT_PROVIDER, model: DEFAULT_MODEL, reasoningLevel: "low" };
+  const warm = {
+    ...candidate,
+    targetThreadId: "thr_A",
+    targetProjectId: "proj_A",
+    turnsUsed: 1,
+    lastUsedAt: now - 5_000,
+  };
+  assert.equal(canReuseWarmHelper(warm, candidate, { targetThreadId: "thr_A", targetProjectId: "proj_A" }, now), true);
+  assert.equal(canReuseWarmHelper(warm, candidate, { targetThreadId: "thr_B", targetProjectId: "proj_A" }, now), false);
+  assert.equal(canReuseWarmHelper(warm, candidate, { targetThreadId: "thr_A", targetProjectId: "proj_B" }, now), false);
+  assert.equal(canReuseWarmHelper(warm, candidate, { targetThreadId: null, targetProjectId: "proj_A" }, now), false);
+  assert.equal(
+    canReuseWarmHelper({ ...warm, turnsUsed: WARM_MAX_TURNS }, candidate, { targetThreadId: "thr_A", targetProjectId: "proj_A" }, now),
+    false,
+  );
+  assert.equal(
+    canReuseWarmHelper({ ...warm, lastUsedAt: now - WARM_IDLE_TTL_MS }, candidate, { targetThreadId: "thr_A", targetProjectId: "proj_A" }, now),
+    false,
+  );
+});
+
+test("resolveVoiceTargetContext prioritizes voice-active DOM composer and never borrows URL thread for new-thread", () => {
+  const mounted = new Map([
+    ["thread/thr_A", { key: "thread/thr_A", projectId: null, threadId: "thr_A", lastActiveSeq: 10 }],
+    ["new-thread/proj_X", { key: "new-thread/proj_X", projectId: "proj_X", threadId: null, lastActiveSeq: 2 }],
+  ]);
+
+  assert.deepEqual(
+    resolveVoiceTargetContext({
+      domCandidates: [
+        { composerKey: "thread/thr_A", hasThreadAttr: true, domThreadId: "thr_A", voiceActive: false, transcribing: false, hasFocus: true, inFocusedPane: true },
+        { composerKey: "new-thread/proj_X", hasThreadAttr: true, domThreadId: null, voiceActive: true, transcribing: true, hasFocus: false, inFocusedPane: false },
+      ],
+      mountedByKey: mounted,
+      urlThreadId: "thr_A",
+    }),
+    { composerKey: "new-thread/proj_X", projectId: "proj_X", threadId: null },
+  );
+
+  // Unregistered new-thread form (data-composer-thread="") still never borrows urlThreadId.
+  assert.deepEqual(
+    resolveVoiceTargetContext({
+      domCandidates: [
+        { composerKey: "new-thread/proj_unmounted", hasThreadAttr: true, domThreadId: null, voiceActive: true, transcribing: true, hasFocus: false, inFocusedPane: true },
+      ],
+      mountedByKey: new Map(),
+      urlThreadId: "thr_A",
+    }),
+    { composerKey: "new-thread/proj_unmounted", projectId: null, threadId: null },
+  );
+
+  // When two panes merely mounted (lastActiveSeq === 0) without voice-active or focus, prefer the URL's thread.
+  const untouched = new Map([
+    ["thread/thr_B", { key: "thread/thr_B", projectId: null, threadId: "thr_B", lastActiveSeq: 0 }],
+    ["thread/thr_A", { key: "thread/thr_A", projectId: null, threadId: "thr_A", lastActiveSeq: 0 }],
+  ]);
+  assert.deepEqual(
+    resolveVoiceTargetContext({
+      domCandidates: [],
+      mountedByKey: untouched,
+      urlThreadId: "thr_B",
+    }),
+    { composerKey: "thread/thr_B", projectId: null, threadId: "thr_B" },
+  );
 });

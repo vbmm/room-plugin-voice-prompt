@@ -43,12 +43,250 @@ export interface HelperCandidate {
   reasoningLevel: string;
 }
 
+export interface HelperIsolationScope {
+  readonly targetThreadId: string | null;
+  readonly targetProjectId: string | null;
+}
+
+export interface WarmHelperLike {
+  readonly providerId: string;
+  readonly model: string;
+  readonly reasoningLevel: string;
+  readonly targetThreadId: string;
+  readonly targetProjectId: string | null;
+  readonly turnsUsed: number;
+  readonly lastUsedAt: number;
+}
+
+export interface VoiceTargetContext {
+  readonly composerKey: string | null;
+  readonly projectId: string | null;
+  readonly threadId: string | null;
+}
+
+export interface ComposerSnapshotLike {
+  readonly key: string;
+  readonly projectId: string | null;
+  readonly threadId: string | null;
+  readonly lastActiveSeq: number;
+}
+
+export interface DomComposerCandidate {
+  readonly composerKey: string | null;
+  readonly hasThreadAttr: boolean;
+  readonly domThreadId: string | null;
+  readonly voiceActive: boolean;
+  readonly transcribing: boolean;
+  readonly hasFocus: boolean;
+  readonly inFocusedPane: boolean;
+}
+
 export function isVoiceTranscriptionUrl(url: string): boolean {
   if (/[?&]part=/i.test(url)) return false;
   return (
     /\/api\/v1\/system\/voice-transcription(?:\/|\?|$)/.test(url) ||
     /\/__cloud\/transcribe(?:\?|$)/.test(url)
   );
+}
+
+export function isVoiceJobCreationUrl(url: string): boolean {
+  return /\/api\/v1\/system\/voice-transcription\/jobs\/?(?:\?|$)/.test(url);
+}
+
+export function extractVoiceJobId(url: string): string | null {
+  const match = url.match(/\/api\/v1\/system\/voice-transcription\/jobs\/([^/?#]+)/);
+  if (!match?.[1]) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
+export function extractCloudTranscribeChunkKey(url: string): string | null {
+  if (!/\/__cloud\/transcribe\?/.test(url) || !/[?&]part=/i.test(url)) return null;
+  const query = url.slice(url.indexOf("?") + 1).split("#")[0] ?? "";
+  const params = new URLSearchParams(query);
+  const key = params.get("key")?.trim();
+  return key ? key : null;
+}
+
+export function extractVoiceRecordingKey(clientId: string | null | undefined): string | null {
+  if (typeof clientId !== "string") return null;
+  const trimmed = clientId.trim();
+  if (!trimmed) return null;
+  const dash = trimmed.indexOf("-");
+  const base = dash > 0 ? trimmed.slice(0, dash) : trimmed;
+  return base || null;
+}
+
+export function resolveEffectiveProjectId(params: {
+  targetThreadId: string | null;
+  requestedProjectId: string | null;
+  threadFound: boolean;
+  threadProjectId: string | null;
+  personalProjectId: string;
+}): string | null {
+  const raw = params.targetThreadId
+    ? (params.threadFound ? params.threadProjectId : null)
+    : params.requestedProjectId;
+  if (!raw || raw === params.personalProjectId) return null;
+  return raw;
+}
+
+export function canReuseWarmHelper(
+  warm: WarmHelperLike | null,
+  candidate: HelperCandidate,
+  scope: HelperIsolationScope,
+  now: number,
+): boolean {
+  if (!warm) return false;
+  if (!scope.targetThreadId) return false;
+  if (warm.targetThreadId !== scope.targetThreadId) return false;
+  if (warm.targetProjectId !== scope.targetProjectId) return false;
+  if (warm.providerId !== candidate.providerId) return false;
+  if (warm.model !== candidate.model) return false;
+  if (warm.reasoningLevel !== candidate.reasoningLevel) return false;
+  if (warm.turnsUsed >= WARM_MAX_TURNS) return false;
+  if (now - warm.lastUsedAt >= WARM_IDLE_TTL_MS) return false;
+  return true;
+}
+
+function candidateContextFromDom(
+  candidate: DomComposerCandidate,
+  mountedByKey: ReadonlyMap<string, ComposerSnapshotLike>,
+): VoiceTargetContext {
+  if (candidate.composerKey) {
+    const meta = mountedByKey.get(candidate.composerKey);
+    if (meta) {
+      return {
+        composerKey: meta.key,
+        projectId: meta.projectId,
+        threadId: meta.threadId,
+      };
+    }
+  }
+  if (candidate.domThreadId) {
+    return {
+      composerKey: candidate.composerKey,
+      projectId: null,
+      threadId: candidate.domThreadId,
+    };
+  }
+  return {
+    composerKey: candidate.composerKey,
+    projectId: null,
+    threadId: null,
+  };
+}
+
+function pickBestDomCandidate(
+  candidates: readonly DomComposerCandidate[],
+  mountedByKey: ReadonlyMap<string, ComposerSnapshotLike>,
+  activeJobComposerKeys?: ReadonlySet<string>,
+): DomComposerCandidate | null {
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0];
+  let best = candidates[0];
+  let bestScore = -1;
+  let bestSeq = -1;
+  for (const c of candidates) {
+    const alreadyBound = Boolean(c.composerKey && activeJobComposerKeys?.has(c.composerKey));
+    const score =
+      (c.transcribing ? 8 : 0) +
+      (!alreadyBound ? 4 : 0) +
+      (c.inFocusedPane ? 2 : 0) +
+      (c.hasFocus ? 1 : 0);
+    const seq = c.composerKey ? (mountedByKey.get(c.composerKey)?.lastActiveSeq ?? 0) : 0;
+    if (score > bestScore || (score === bestScore && seq > bestSeq)) {
+      best = c;
+      bestScore = score;
+      bestSeq = seq;
+    }
+  }
+  return best;
+}
+
+export function resolveVoiceTargetContext(params: {
+  domCandidates: readonly DomComposerCandidate[];
+  mountedByKey: ReadonlyMap<string, ComposerSnapshotLike>;
+  activeJobComposerKeys?: ReadonlySet<string>;
+  urlThreadId: string | null;
+}): VoiceTargetContext {
+  const { domCandidates, mountedByKey, activeJobComposerKeys, urlThreadId } = params;
+
+  const voiceActive = domCandidates.filter((c) => c.voiceActive);
+  if (voiceActive.length > 0) {
+    const chosen = pickBestDomCandidate(voiceActive, mountedByKey, activeJobComposerKeys)!;
+    return candidateContextFromDom(chosen, mountedByKey);
+  }
+
+  const focused = domCandidates.filter((c) => c.hasFocus);
+  if (focused.length > 0) {
+    const chosen = pickBestDomCandidate(focused, mountedByKey, activeJobComposerKeys)!;
+    return candidateContextFromDom(chosen, mountedByKey);
+  }
+
+  const inFocusedPane = domCandidates.filter((c) => c.inFocusedPane);
+  if (inFocusedPane.length > 0) {
+    const chosen = pickBestDomCandidate(inFocusedPane, mountedByKey, activeJobComposerKeys)!;
+    return candidateContextFromDom(chosen, mountedByKey);
+  }
+
+  if (domCandidates.length > 0) {
+    let bestConnected: DomComposerCandidate | null = null;
+    let bestSeq = 0;
+    for (const c of domCandidates) {
+      if (!c.composerKey) continue;
+      const meta = mountedByKey.get(c.composerKey);
+      if (meta && meta.lastActiveSeq > bestSeq) {
+        bestConnected = c;
+        bestSeq = meta.lastActiveSeq;
+      }
+    }
+    if (bestConnected) {
+      return candidateContextFromDom(bestConnected, mountedByKey);
+    }
+    const matchingUrl = urlThreadId
+      ? domCandidates.find((c) => {
+          const meta = c.composerKey ? mountedByKey.get(c.composerKey) : null;
+          return (meta?.threadId ?? c.domThreadId) === urlThreadId;
+        })
+      : null;
+    if (matchingUrl) {
+      return candidateContextFromDom(matchingUrl, mountedByKey);
+    }
+    if (domCandidates.length === 1) {
+      return candidateContextFromDom(domCandidates[0], mountedByKey);
+    }
+  }
+
+  let bestMounted: ComposerSnapshotLike | null = null;
+  for (const meta of mountedByKey.values()) {
+    if (meta.lastActiveSeq > 0 && (!bestMounted || meta.lastActiveSeq > bestMounted.lastActiveSeq)) {
+      bestMounted = meta;
+    }
+  }
+  if (!bestMounted && urlThreadId) {
+    for (const meta of mountedByKey.values()) {
+      if (meta.threadId === urlThreadId) {
+        bestMounted = meta;
+        break;
+      }
+    }
+  }
+  if (!bestMounted && mountedByKey.size === 1) {
+    bestMounted = mountedByKey.values().next().value ?? null;
+  }
+  if (bestMounted) {
+    return {
+      composerKey: bestMounted.key,
+      projectId: bestMounted.projectId,
+      threadId: bestMounted.threadId,
+    };
+  }
+
+  return { composerKey: null, projectId: null, threadId: urlThreadId };
 }
 
 export function extractVoiceTranscript(payload: unknown): string | null {
