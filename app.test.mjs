@@ -96,9 +96,34 @@ globalThis.window = globalThis;
 globalThis.location = { pathname: "/" };
 window.fetch = baseFetch;
 
+// The live transcription service, as Cloudroom's live-voice.ts uses it: audio goes in, and asking to commit settles the
+// text of what was said.
+const LIVE_URL = "wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v3_live&token=t";
+globalThis.WebSocket = class {
+  received = [];
+  constructor(url) { this.url = url; }
+  send(data) {
+    this.received.push(data);
+    if (JSON.parse(data).commit) queueMicrotask(() => this.onmessage?.({ data: JSON.stringify({ message_type: "committed_transcript", text: RAW }) }));
+  }
+  close() { queueMicrotask(() => this.onclose?.()); }
+};
+const audio = (commit) => JSON.stringify({ message_type: "input_audio_chunk", audio_base_64: "AAAA", commit });
+
+// How Cloudroom ends a dictation shown live. Resolves with the text it delivers with no further request, or null when
+// it transcribes the recording instead.
+function endLiveDictation(socket) {
+  return new Promise((resolve) => {
+    socket.onclose = () => resolve(null);
+    socket.onmessage = ({ data }) => resolve(JSON.parse(data).text);
+    socket.send(audio(true));
+  });
+}
+
 let registration;
 let customization;
 let currentComposer = null;
+let autoReframeVoice = true;
 const effects = [];
 const cleanups = [];
 const reactStub = {
@@ -110,7 +135,7 @@ const element = (type, props) => ({ type, props });
 const sdkStub = {
   definePluginApp: (setup) => ({ setup, __roomPluginApp: true }),
   useComposer: () => currentComposer,
-  useSettings: () => ({ values: { autoReframeVoice: true, minVoiceWords: 5 }, isLoading: false }),
+  useSettings: () => ({ values: { autoReframeVoice, minVoiceWords: 5 }, isLoading: false }),
 };
 globalThis.__roomPluginRuntime = new Proxy(
   { react: reactStub, pluginSdkApp: sdkStub, jsxRuntime: { jsx: element, jsxs: element, Fragment: "fragment" } },
@@ -163,6 +188,7 @@ beforeEach(() => {
   rpcBodies.length = 0;
   rpcFails = false;
   rpcHangs = false;
+  autoReframeVoice = true;
   recordings = new Map();
   storeCreated = false;
   visibleThread = null;
@@ -183,6 +209,28 @@ test("a completed transcription is rewritten, and a failed rewrite returns the r
 
   rpcFails = true;
   assert.equal((await poll("job_ko")).text, RAW);
+});
+
+test("a dictation shown live is transcribed from its recording at the end, so its text can be rewritten", async () => {
+  const socket = new WebSocket(LIVE_URL);
+  socket.send(audio(false));
+  assert.deepEqual(socket.received, [audio(false)], "the words still show live while the author talks");
+  assert.equal(await endLiveDictation(socket), null);
+});
+
+test("with automatic rewriting off, a dictation shown live keeps its live text", async () => {
+  autoReframeVoice = false;
+  mountComposer("live-off", { kind: "thread", threadId: "thr_A" });
+  assert.equal(await endLiveDictation(new WebSocket(LIVE_URL)), RAW);
+  autoReframeVoice = true;
+  mountComposer("live-on", { kind: "thread", threadId: "thr_A" });
+  assert.equal(await endLiveDictation(new WebSocket(LIVE_URL)), null);
+});
+
+test("other sockets are left alone, whatever they send", async () => {
+  const socket = new WebSocket("wss://cloudroom.example/api/v1/ws");
+  assert.equal(await endLiveDictation(socket), RAW);
+  assert.deepEqual(socket.received, [audio(true)]);
 });
 
 test("chunk uploads (?part=) are not rewritten", async () => {
@@ -317,4 +365,5 @@ test("after unmount, a wrapper that could not be unhooked only passes requests o
   dispose?.();
   assert.equal((await poll("job_3")).text, RAW);
   assert.deepEqual(calls, [`${JOBS}/job_3`]);
+  assert.equal(await endLiveDictation(new WebSocket(LIVE_URL)), RAW);
 });
