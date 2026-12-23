@@ -44,27 +44,68 @@ const THREADS = {
   },
 };
 
-function createHarness({ settings = {}, complete } = {}) {
+const HAIKU = "claude-code/claude-haiku-5-5";
+const HELIUM = "acp-antigravity/gemini-helium";
+const DEFAULT = "claude-code/claude-opus-5-5";
+const CATALOG = {
+  "claude-code": [["claude-opus-5-5", "Opus 5.5"], ["claude-haiku-5-5", "Haiku 5.5"]],
+  "acp-antigravity": [["gemini-helium", "Gemini Helium"]],
+  codex: new Error("Codex CLI not found"),
+};
+
+// Loads the plugin like Cloudroom does. `settings` are the stored values and `kv` the plugin's storage: both outlive a
+// reload. Like Cloudroom, it refuses to define a setting twice, and reads a stored value a select does not list as the
+// select's default.
+async function createHarness({ settings = {}, complete, catalog = {}, kv = new Map() } = {}) {
   const modelInputs = [];
   const modelsAsked = [];
+  const stored = { ...settings };
   let threadSeq = 0;
   let handlers = null;
+  let descriptors = {};
+  let services = [];
+  let unload = new AbortController();
+  let reloads = 0;
   const requireThread = (threadId) => {
     const thread = THREADS[threadId];
     if (!thread) throw new Error("HTTP 404: Thread not found");
     return { id: threadId, ...thread };
   };
 
-  mod.default({
+  const readSettings = () =>
+    Object.fromEntries(
+      Object.entries(descriptors).map(([key, d]) => {
+        const value = stored[key] ?? d.default;
+        return [key, d.type === "select" && !d.options.includes(value) ? d.default : value];
+      }),
+    );
+  const load = async () => {
+    unload.abort();
+    unload = new AbortController();
+    descriptors = {};
+    services = [];
+    await mod.default(api);
+    for (const service of services) void service.start(unload.signal);
+  };
+  const api = {
     log: { info() {}, warn() {} },
     onDispose() {},
+    storage: {
+      kv: {
+        get: async (key) => (kv.has(key) ? JSON.parse(kv.get(key)) : undefined),
+        set: async (key, value) => void kv.set(key, JSON.stringify(value)),
+      },
+    },
+    background: { service: (_name, service) => services.push(service) },
     settings: {
-      define: (definitions) => ({
-        get: async () => ({
-          ...Object.fromEntries(Object.entries(definitions).map(([key, d]) => [key, d.default])),
-          ...settings,
-        }),
-      }),
+      define: (added) => {
+        for (const [key, d] of Object.entries(added)) {
+          if (key in descriptors) throw new Error(`setting "${key}" is already defined`);
+          if (d.type === "select" && !d.options.includes(d.default)) throw new Error("default must be one of its options");
+          descriptors[key] = d;
+        }
+        return { get: async () => readSettings(), experimental_set: async (values) => void Object.assign(stored, values) };
+      },
     },
     rpc: { register: (_contract, h) => { handlers = h; } },
     experimental_aiServices: {
@@ -81,7 +122,28 @@ function createHarness({ settings = {}, complete } = {}) {
         files: async ({ projectId }) => ({ files: PROJECT_FILES[projectId] ?? [] }),
         fileContent: async () => ({ contentEncoding: "utf8", content: "" }),
       },
+      plugins: {
+        reload: async () => {
+          reloads += 1;
+          await load();
+        },
+      },
+      providers: {
+        models: async ({ providerId }) => {
+          const models = catalog[providerId];
+          if (models instanceof Error) throw models;
+          return { models: models.map(([model, displayName]) => ({ model, displayName })) };
+        },
+      },
       system: {
+        config: async () => ({
+          aiServices: {
+            services: [
+              ...Object.keys(catalog).map((id) => ({ id, displayName: id, kinds: ["inference"] })),
+              { id: "ears", displayName: "Ears", kinds: ["voice"] },
+            ],
+          },
+        }),
         providerStates: async () => ({ providers: [{ providerId: "acp-antigravity", status: "ready" }] }),
         usageLimits: async () => ({}),
       },
@@ -111,15 +173,30 @@ function createHarness({ settings = {}, complete } = {}) {
         delete: async () => {},
       },
     },
-  });
+  };
+  await load();
   const dictate = (text, target) => handlers.reframe({ text, source: "voice", ...target });
-  return { dictate, modelInputs, modelsAsked };
+  return {
+    dictate,
+    modelInputs,
+    modelsAsked,
+    kv,
+    load,
+    reloads: () => reloads,
+    field: () => descriptors.rewriteModel,
+    selected: () => readSettings().rewriteModel,
+    pick: (value) => void (stored.rewriteModel = value),
+    close: () => unload.abort(),
+  };
 }
+const settle = async () => {
+  for (let i = 0; i < 50; i++) await new Promise(setImmediate);
+};
 
 const VAGUE = "go ahead and do it like we usually do";
 
 test("the model receives the plugin's prompt only, never the user's global rules or another project", async () => {
-  const h = createHarness();
+  const h = await createHarness();
   await h.dictate(VAGUE, { threadId: "thr_beta" });
 
   assert.equal(h.modelInputs.length, 1);
@@ -129,7 +206,7 @@ test("the model receives the plugin's prompt only, never the user's global rules
 });
 
 test("a vague dictation in thread B after one in thread A carries nothing from A", async () => {
-  const h = createHarness();
+  const h = await createHarness();
   await h.dictate("please debug the webhook retry backoff right now", { threadId: "thr_alpha" });
   await h.dictate(VAGUE, { threadId: "thr_beta" });
 
@@ -139,7 +216,7 @@ test("a vague dictation in thread B after one in thread A carries nothing from A
 });
 
 test("a second dictation in the same thread carries nothing from the first", async () => {
-  const h = createHarness();
+  const h = await createHarness();
   await h.dictate("rename the falcon preset to osprey everywhere", { threadId: "thr_beta" });
   await h.dictate(VAGUE, { threadId: "thr_beta" });
 
@@ -148,14 +225,14 @@ test("a second dictation in the same thread carries nothing from the first", asy
 });
 
 test("the question at the end of a long agent message reaches the model", async () => {
-  const h = createHarness();
+  const h = await createHarness();
   await h.dictate("no I meant the other thing, the Falcon one", { threadId: "thr_beta" });
 
   assert.match(h.modelInputs[0], /Shall I free the scratch drive named Falcon\?/);
 });
 
 test("concurrent dictations in two threads each see their own thread only", async () => {
-  const h = createHarness();
+  const h = await createHarness();
   await Promise.all([h.dictate(VAGUE, { threadId: "thr_alpha" }), h.dictate(VAGUE, { threadId: "thr_beta" })]);
 
   const alpha = h.modelInputs.find((input) => input.includes("AlphaPayments"));
@@ -165,7 +242,7 @@ test("concurrent dictations in two threads each see their own thread only", asyn
 });
 
 test("a thread's own project wins over the project the client sent", async () => {
-  const h = createHarness();
+  const h = await createHarness();
   const personal = await h.dictate("organize my errands list by time of day", { threadId: "thr_personal", projectId: "proj_alpha" });
   const beta = await h.dictate("adjust the wet dry mix for acoustic guitars", { threadId: "thr_beta", projectId: "proj_alpha" });
 
@@ -178,7 +255,7 @@ test("a thread's own project wins over the project the client sent", async () =>
 });
 
 test("no thread, or one that cannot be read, means no thread context", async () => {
-  const h = createHarness();
+  const h = await createHarness();
   const unknown = await h.dictate(VAGUE, { threadId: null, projectId: null });
   const deleted = await h.dictate(VAGUE, { threadId: "thr_deleted", projectId: "proj_alpha" });
   const newThread = await h.dictate(VAGUE, { threadId: null, projectId: "proj_beta" });
@@ -193,7 +270,7 @@ test("no thread, or one that cannot be read, means no thread context", async () 
 });
 
 test("the backup model gets the same prompt when the first one fails, and a double failure rejects", async () => {
-  const flaky = createHarness({
+  const flaky = await createHarness({
     settings: { rewriteModel: "svc/first" },
     complete: ({ model }) => {
       if (model === "svc/first") throw new Error("overloaded");
@@ -206,14 +283,14 @@ test("the backup model gets the same prompt when the first one fails, and a doub
   assert.equal(result.model, flaky.modelsAsked[1]);
   assert.equal(flaky.modelInputs[0], flaky.modelInputs[1]);
 
-  const down = createHarness({ complete: () => ({ rewritten_prompt: "  " }) });
+  const down = await createHarness({ complete: () => ({ rewritten_prompt: "  " }) });
   await assert.rejects(down.dictate(VAGUE, { threadId: "thr_beta" }));
 });
 
 test("a long dictation gets 35 seconds, and the backup model only what is left of the composer's 55", async (t) => {
   t.mock.timers.enable({ apis: ["Date"] });
   const limits = [];
-  const slow = createHarness({
+  const slow = await createHarness({
     complete: ({ timeoutMs }) => {
       limits.push(timeoutMs);
       t.mock.timers.tick(timeoutMs);
@@ -227,7 +304,7 @@ test("a long dictation gets 35 seconds, and the backup model only what is left o
 
   // Cloudroom can queue a call before its time limit starts, and reads a limit of 0 or less as its default of 30 seconds.
   limits.length = 0;
-  const queued = createHarness({
+  const queued = await createHarness({
     complete: ({ timeoutMs }) => {
       limits.push(timeoutMs);
       t.mock.timers.tick(20_000 + timeoutMs);
@@ -239,11 +316,106 @@ test("a long dictation gets 35 seconds, and the backup model only what is left o
 });
 
 test("short voice replies and slash commands stay raw and never reach a model", async () => {
-  const h = createHarness();
+  const h = await createHarness();
   for (const text of ["looks good to me", "/review the new auth module before the release"]) {
     const result = await h.dictate(text, { threadId: "thr_beta" });
     assert.equal(result.skipped, true);
     assert.equal(result.rewritten, text);
   }
   assert.equal(h.modelInputs.length, 0);
+});
+
+test("the model setting becomes a menu of what Cloudroom lists, light models first, and the picked one rewrites", async () => {
+  const h = await createHarness({ catalog: CATALOG });
+  assert.equal(h.field().type, "string", "nothing is known yet");
+  await settle();
+
+  assert.equal(h.field().type, "select");
+  assert.deepEqual(h.field().options, [HAIKU, HELIUM, DEFAULT]);
+  assert.equal(h.field().experimental_optionLabels[HAIKU], "Haiku 5.5 · claude-code");
+  assert.equal(h.selected(), DEFAULT);
+  assert.equal(h.reloads(), 1);
+
+  h.pick(HELIUM);
+  const result = await h.dictate(VAGUE, { threadId: "thr_beta" });
+  assert.equal(result.model, HELIUM);
+  assert.deepEqual(h.modelsAsked, [HELIUM]);
+  h.close();
+});
+
+test("an unchanged list does not reload the plugin again", async () => {
+  const h = await createHarness({ catalog: CATALOG });
+  await settle();
+  h.pick(HAIKU);
+  await h.load();
+  await settle();
+  assert.equal(h.reloads(), 1);
+  assert.equal(h.selected(), HAIKU);
+  h.close();
+});
+
+test("a model name typed in an earlier version is moved to its menu entry", async () => {
+  const h = await createHarness({ catalog: CATALOG, settings: { rewriteModel: "Gemini Helium" } });
+  await settle();
+  assert.equal(h.selected(), HELIUM);
+  await h.dictate(VAGUE, { threadId: "thr_beta" });
+  assert.deepEqual(h.modelsAsked, [HELIUM]);
+  h.close();
+});
+
+test("a saved model that is not listed, or no longer, stays selected and stays in use", async () => {
+  const typed = await createHarness({ catalog: CATALOG, settings: { rewriteModel: "svc/private-model" } });
+  await settle();
+  assert.equal(typed.selected(), "svc/private-model");
+  assert.equal(typed.field().options.at(-1), "svc/private-model");
+  await typed.dictate(VAGUE, { threadId: "thr_beta" });
+  assert.deepEqual(typed.modelsAsked, ["svc/private-model"]);
+  typed.close();
+
+  const catalog = { ...CATALOG };
+  const h = await createHarness({ catalog });
+  await settle();
+  h.pick(HELIUM);
+  delete catalog["acp-antigravity"];
+  await h.load();
+  await settle();
+  assert.equal(h.selected(), HELIUM);
+  assert.match(h.field().experimental_optionLabels[HELIUM], /not listed now/);
+  h.pick(HAIKU);
+  await h.load();
+  await settle();
+  assert.deepEqual(h.field().options, [HAIKU, DEFAULT]);
+  h.close();
+});
+
+test("a service that fails to list its models keeps the ones it had", async () => {
+  const catalog = { ...CATALOG };
+  const h = await createHarness({ catalog });
+  await settle();
+  catalog["acp-antigravity"] = new Error("not signed in");
+  await h.load();
+  await settle();
+  assert.deepEqual(h.field().options, [HAIKU, HELIUM, DEFAULT]);
+  assert.equal(h.reloads(), 1);
+  h.close();
+});
+
+test("with no list at all, the model stays a text field and rewrites still work", async () => {
+  for (const catalog of [{}, { codex: new Error("down") }, { "claude-code": [] }]) {
+    const h = await createHarness({ catalog, settings: { rewriteModel: HAIKU } });
+    await settle();
+    assert.equal(h.field().type, "string");
+    assert.equal(h.reloads(), 0);
+    await h.dictate(VAGUE, { threadId: "thr_beta" });
+    assert.deepEqual(h.modelsAsked, [HAIKU]);
+    h.close();
+  }
+});
+
+test("a stored list the plugin cannot read is ignored, and replaced", async () => {
+  const h = await createHarness({ catalog: CATALOG, kv: new Map([["model-list", JSON.stringify({ services: "?" })]]) });
+  assert.equal(h.field().type, "string");
+  await settle();
+  assert.equal(h.field().type, "select");
+  h.close();
 });

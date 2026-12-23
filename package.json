@@ -44,7 +44,7 @@
     "typescript": "^5.7.0"
   },
   "scripts": {
-    "test": "node --experimental-strip-types --test lib.test.ts app.test.mjs server.test.mjs",
+    "test": "node --experimental-strip-types --test lib.test.ts models.test.ts app.test.mjs server.test.mjs",
     "typecheck": "tsc --noEmit -p .",
     "build": "room-cli plugin build",
     "check": "npm run typecheck && npm test"

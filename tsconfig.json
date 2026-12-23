@@ -11,5 +11,5 @@
     "skipLibCheck": true,
     "allowImportingTsExtensions": true
   },
-  "include": ["server.ts", "app.tsx", "lib.ts", "lib.test.ts"]
+  "include": ["server.ts", "app.tsx", "lib.ts", "lib.test.ts", "models.test.ts"]
 }
