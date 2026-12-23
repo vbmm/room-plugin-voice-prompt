@@ -11,8 +11,10 @@ import {
   VOICE_FRESHNESS_MS,
   applyReframedText,
   draftContainsTranscript,
+  endsLiveVoice,
   extractVoiceJobId,
   extractVoiceTranscript,
+  isLiveVoiceUrl,
   isVoiceJobCreationUrl,
   isVoiceTranscriptionUrl,
   parseRecordingId,
@@ -675,8 +677,23 @@ export default definePluginApp((app) => {
 
       window.fetch = wrappedFetch;
 
+      // While the author talks, Cloudroom shows the words over a socket. If it stays up to the end, that text is
+      // delivered with no request to rewrite. Hanging up in place of the last message makes Cloudroom transcribe the
+      // recording, which goes through wrappedFetch.
+      const originalSend = WebSocket.prototype.send;
+      const wrappedSend: typeof originalSend = function (this: WebSocket, data) {
+        const rewrites = !signal.aborted && (!settingsSnapshot.loaded || settingsSnapshot.autoReframeVoice);
+        if (rewrites && isLiveVoiceUrl(this.url) && endsLiveVoice(data)) this.close();
+        else originalSend.call(this, data);
+      };
+
+      WebSocket.prototype.send = wrappedSend;
+
       const restore = () => {
         voiceTargetByJobId.clear();
+        if (WebSocket.prototype.send === wrappedSend) {
+          WebSocket.prototype.send = originalSend;
+        }
         if (window.fetch === wrappedFetch) {
           window.fetch = originalFetch;
         }

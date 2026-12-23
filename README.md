@@ -6,7 +6,7 @@ For typed prompts, it adds a sparkle button next to **Send** that rewrites the d
 
 ## What it does
 
-- **Voice Mode transcripts.** When Cloudroom finishes a transcription, the plugin rewrites it before the text reaches the composer. A banner shows the progress and offers **Undo to raw**.
+- **Voice Mode transcripts.** When Cloudroom finishes a transcription, the plugin rewrites it before the text reaches the composer. A banner shows the progress and offers **Undo to raw**. Words that Cloudroom shows live stay on screen while you talk. When you stop, the recording is transcribed again and that text is rewritten.
 - **Short replies stay raw.** Voice transcripts under 5 words ("yes", "looks good") and messages that start with a `/command` or `!command` go through unchanged.
 - **Typed prompts.** Click the sparkle button next to **Send** to rewrite and send. Shift-click it, or use **Reframe + Sharpen draft (preview)** in the **+** menu, to rewrite without sending. The **Send** menu has **Reframe + Sharpen & Send**.
 - **Failure keeps your text.** If the rewrite fails, your original words stay in the composer and a banner says why. A rewrite gives up after 55 seconds.
@@ -94,12 +94,13 @@ The request uses your own account with that service, so it counts against your p
 ## How it works
 
 - `app.tsx` wraps `window.fetch` to catch Cloudroom's voice transcription responses (`/api/v1/system/voice-transcription` and `/__cloud/transcribe`). It calls the plugin's `reframe` RPC and replaces the `text` field before the composer reads it. It also adds the composer button, menus, and banner.
+- When Cloudroom transcribes live, it delivers that text without a request the plugin could rewrite. So `app.tsx` also wraps `WebSocket.prototype.send`: when a live dictation ends, it closes the ElevenLabs socket instead of asking for the final text. Cloudroom then transcribes the recording as it does without live words. With `autoReframeVoice` off, the live text is used as is.
 - `voice-recordings.ts` reads which draft a recording belongs to from Cloudroom's `cloudroom-voice` IndexedDB database.
 - `server.ts` gathers the context and asks the model.
 - `models.ts` orders the model menu.
 - `lib.ts` holds the prompt and the pure logic.
 
-The voice part depends on Cloudroom internals. If an update renames the transcription endpoints, voice rewriting stops and your transcripts pass through unchanged. If it changes the recording store, voice rewrites lose their thread context. The typed-prompt button keeps working.
+The voice part depends on Cloudroom internals. If an update renames the transcription endpoints or changes how live dictation ends, voice rewriting stops and your transcripts pass through unchanged. If it changes the recording store, voice rewrites lose their thread context. The typed-prompt button keeps working.
 
 ## Develop
 

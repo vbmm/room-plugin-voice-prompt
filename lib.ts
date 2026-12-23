@@ -33,6 +33,21 @@ export function isVoiceTranscriptionUrl(url: string): boolean {
   );
 }
 
+export function isLiveVoiceUrl(url: string): boolean {
+  return /^wss:\/\/api\.elevenlabs\.io\/v1\/speech-to-text\/realtime(?:\?|$)/.test(url);
+}
+
+// Cloudroom asks for a commit once, when the author ends the dictation.
+export function endsLiveVoice(message: unknown): boolean {
+  if (typeof message !== "string") return false;
+  try {
+    const body: unknown = JSON.parse(message);
+    return typeof body === "object" && body !== null && "commit" in body && body.commit === true;
+  } catch {
+    return false;
+  }
+}
+
 export function isVoiceJobCreationUrl(url: string): boolean {
   return /\/api\/v1\/system\/voice-transcription\/jobs\/?(?:\?|$)/.test(url);
 }
