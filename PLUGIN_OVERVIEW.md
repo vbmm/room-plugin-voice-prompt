@@ -11,7 +11,7 @@ Speak your request, and Voice Prompt turns the transcript into a prompt the codi
 
 A model receives your words, the latest messages of the thread you are in, and a short summary of its project: up to 20 file names and excerpts of `AGENTS.md` or `README.md` and `package.json`. Dot files such as `.env` are skipped.
 
-Threads never mix. Every rewrite is a separate request with no tools, no history, and none of your global instructions. A recording keeps the thread it was started in, even if you switch threads or retry it later.
+Threads never mix. Every rewrite is a separate request with no tools and no history. On Claude Code it gets none of your global instructions. On Antigravity it still receives them, but is told not to use them. A recording keeps the thread it was started in, even if you switch threads or retry it later.
 
 ## Requirements
 
