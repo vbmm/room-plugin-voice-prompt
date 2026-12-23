@@ -1,70 +1,84 @@
-// Run `room-cli plugin build` first. Loads the built dist/server.js with a mocked RoomPluginApi and tests reframe RPC isolation.
+// Run `room-cli plugin build` first. Loads the built dist/server.js with a mocked RoomPluginApi and checks what the
+// rewriting model really receives. The mock copies two behaviours of Cloudroom: an agent thread starts with the user's
+// global rules on top of the plugin's prompt, and conversationOutline cuts every message at 200 characters.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 
 const SERVER = process.env.SERVER_JS ?? new URL("./dist/server.js", import.meta.url).pathname;
 const mod = await import(pathToFileURL(SERVER).href);
-const voicePromptPlugin = mod.default;
 
-function createHarness() {
-  let spawnSeq = 0;
-  const helperTurns = new Map();
-  const spawned = [];
-  const deleted = [];
+const GLOBAL_RULES = "Global rules of this user: track requests in TRACKER.md for ProjectOmega, run heavy work on the build server.";
+
+const PROJECTS = {
+  proj_personal: { id: "proj_personal", kind: "personal", name: "Personal", sources: [] },
+  proj_alpha: { id: "proj_alpha", kind: "standard", name: "AlphaPayments", sources: [] },
+  proj_beta: { id: "proj_beta", kind: "standard", name: "BetaMusic", sources: [] },
+};
+const PROJECT_FILES = {
+  proj_alpha: ["stripe/webhook.ts", "billing/invoice.ts"],
+  proj_beta: ["audio/reverb.ts", "synth/oscillator.ts"],
+};
+const LONG_REPORT = `The plate reverb pass is finished. ${"Every preset was measured twice. ".repeat(20)}`;
+const THREADS = {
+  thr_alpha: {
+    title: "Fix Stripe webhook retries",
+    projectId: "proj_alpha",
+    messages: [
+      ["user", "Stripe webhook fails with 500 on duplicate events"],
+      ["assistant", "I will add an idempotency key to stripe/webhook.ts."],
+    ],
+  },
+  thr_beta: {
+    title: "Add plate reverb filter",
+    projectId: "proj_beta",
+    messages: [
+      ["user", "Plate reverb tail clips at high decay"],
+      ["assistant", `${LONG_REPORT}Shall I free the scratch drive named Falcon?`],
+    ],
+  },
+  thr_personal: {
+    title: "Personal checklist",
+    projectId: "proj_personal",
+    messages: [["user", "Plan grocery and dentist errands"]],
+  },
+};
+
+function createHarness({ settings = {}, complete } = {}) {
+  const modelInputs = [];
+  const modelsAsked = [];
+  let threadSeq = 0;
   let handlers = null;
-  let disposeFn = null;
-
-  const projects = {
-    proj_personal: { id: "proj_personal", kind: "personal", name: "Personal", sources: [] },
-    proj_alpha: { id: "proj_alpha", kind: "standard", name: "AlphaPayments", sources: [] },
-    proj_beta: { id: "proj_beta", kind: "standard", name: "BetaMusic", sources: [] },
-  };
-  const projectFiles = {
-    proj_alpha: ["stripe/webhook.ts", "billing/invoice.ts"],
-    proj_beta: ["audio/reverb.ts", "synth/oscillator.ts"],
-  };
-  const threads = {
-    thr_alpha_1: { id: "thr_alpha_1", title: "Fix Stripe webhook retries", projectId: "proj_alpha" },
-    thr_alpha_2: { id: "thr_alpha_2", title: "Export PDF invoices", projectId: "proj_alpha" },
-    thr_beta_1: { id: "thr_beta_1", title: "Add plate reverb filter", projectId: "proj_beta" },
-    thr_personal_1: { id: "thr_personal_1", title: "Personal checklist", projectId: "proj_personal" },
-  };
-  const outlines = {
-    thr_alpha_1: [{ role: "user", preview: "Stripe webhook fails with 500 on duplicate events" }],
-    thr_alpha_2: [{ role: "user", preview: "PDF invoice generator drops VAT line" }],
-    thr_beta_1: [{ role: "user", preview: "Plate reverb tail clips at high decay" }],
-    thr_personal_1: [{ role: "user", preview: "Plan grocery and dentist errands" }],
+  const requireThread = (threadId) => {
+    const thread = THREADS[threadId];
+    if (!thread) throw new Error("HTTP 404: Thread not found");
+    return { id: threadId, ...thread };
   };
 
-  const room = {
-    log: { info: () => {}, warn: () => {} },
-    onDispose: (fn) => {
-      disposeFn = fn;
-    },
+  mod.default({
+    log: { info() {}, warn() {} },
+    onDispose() {},
     settings: {
-      define: () => ({
+      define: (definitions) => ({
         get: async () => ({
-          autoReframeVoice: true,
-          minVoiceWords: 5,
-          extraRules: "",
-          routingMode: "auto",
-          providerId: "acp-antigravity",
-          model: "gemini-4-neon",
-          reasoningLevel: "low",
+          ...Object.fromEntries(Object.entries(definitions).map(([key, d]) => [key, d.default])),
+          ...settings,
         }),
       }),
     },
-    rpc: {
-      register: (_contract, h) => {
-        handlers = h;
+    rpc: { register: (_contract, h) => { handlers = h; } },
+    experimental_aiServices: {
+      complete: async ({ prompt, model }) => {
+        modelInputs.push(prompt);
+        modelsAsked.push(model);
+        return complete ? complete({ prompt, model }) : { rewritten_prompt: `rewrite ${modelInputs.length}` };
       },
     },
     sdk: {
       projects: {
-        list: async () => Object.values(projects),
-        get: async ({ projectId }) => projects[projectId] ?? null,
-        files: async ({ projectId }) => ({ files: projectFiles[projectId] ?? [] }),
+        list: async () => Object.values(PROJECTS),
+        get: async ({ projectId }) => PROJECTS[projectId],
+        files: async ({ projectId }) => ({ files: PROJECT_FILES[projectId] ?? [] }),
         fileContent: async () => ({ contentEncoding: "utf8", content: "" }),
       },
       system: {
@@ -72,181 +86,136 @@ function createHarness() {
         usageLimits: async () => ({}),
       },
       threads: {
-        get: async ({ threadId }) => threads[threadId] ?? null,
-        conversationOutline: async ({ threadId }) => ({ items: outlines[threadId] ?? [] }),
+        get: async ({ threadId }) => requireThread(threadId),
+        conversationOutline: async ({ threadId }) => ({
+          items: requireThread(threadId).messages.map(([role, text]) => ({ role, preview: text.slice(0, 200) })),
+        }),
+        timeline: async ({ threadId }) => ({
+          rows: requireThread(threadId).messages.flatMap(([role, text]) => [
+            { kind: "conversation", role, text },
+            { kind: "turn" },
+          ]),
+        }),
         spawn: async ({ prompt }) => {
-          const id = `thr_helper_${++spawnSeq}`;
-          spawned.push(id);
-          helperTurns.set(id, [prompt]);
-          return { id };
+          modelInputs.push(`${GLOBAL_RULES}\n\n${prompt}`);
+          return { id: `thr_helper_${++threadSeq}` };
         },
-        events: {
-          list: async ({ threadId }) => [{ seq: helperTurns.get(threadId)?.length ?? 1 }],
-          wait: async () => ({ type: "turn/started" }),
-        },
-        send: async ({ threadId, input }) => {
-          helperTurns.get(threadId)?.push(input[0].text);
+        events: { list: async () => [{ seq: 1 }], wait: async () => ({ type: "turn/started" }) },
+        send: async ({ input }) => {
+          modelInputs.push(`${modelInputs.at(-1)}\n\n${input[0].text}`);
           return { delivery: "sent" };
         },
         wait: async () => {},
-        output: async ({ threadId }) => {
-          const turns = helperTurns.get(threadId) ?? [];
-          const latest = turns[turns.length - 1] ?? "";
-          return { output: `<rewritten_prompt>${threadId}#${turns.length}: ${latest.slice(0, 60)}</rewritten_prompt>` };
-        },
+        output: async () => ({ output: `<rewritten_prompt>rewrite ${modelInputs.length}</rewritten_prompt>` }),
         stop: async () => {},
-        delete: async ({ threadId }) => {
-          deleted.push(threadId);
-        },
+        delete: async () => {},
       },
     },
-  };
-
-  voicePromptPlugin(room);
-  return { handlers, helperTurns, spawned, deleted, dispose: () => disposeFn?.() };
+  });
+  const dictate = (text, target) => handlers.reframe({ text, source: "voice", ...target });
+  return { dictate, modelInputs, modelsAsked };
 }
 
-test("switching between two threads in different projects isolates helper sessions and context", async () => {
+const VAGUE = "go ahead and do it like we usually do";
+
+test("the model receives the plugin's prompt only, never the user's global rules or another project", async () => {
   const h = createHarness();
-  const rAlpha = await h.handlers.reframe({
-    text: "please debug the webhook retry backoff right now",
-    source: "voice",
-    threadId: "thr_alpha_1",
-  });
-  const rBeta = await h.handlers.reframe({
-    text: "please tune the decay curve on the reverb",
-    source: "voice",
-    threadId: "thr_beta_1",
-  });
+  await h.dictate(VAGUE, { threadId: "thr_beta" });
 
-  assert.equal(rAlpha.warmHit, false);
-  assert.equal(rBeta.warmHit, false);
-  assert.deepEqual(h.spawned, ["thr_helper_1", "thr_helper_2"]);
-  assert.ok(h.deleted.includes("thr_helper_1"), "previous thread's helper must be deleted on thread switch");
-
-  const betaHistory = h.helperTurns.get("thr_helper_2").join("\n");
-  assert.match(betaHistory, /Project: BetaMusic/);
-  assert.match(betaHistory, /Plate reverb tail clips/);
-  assert.doesNotMatch(betaHistory, /AlphaPayments|Stripe webhook/);
-  await h.dispose();
+  assert.equal(h.modelInputs.length, 1);
+  assert.match(h.modelInputs[0], /go ahead and do it like we usually do/);
+  assert.match(h.modelInputs[0], /Plate reverb tail clips/);
+  assert.doesNotMatch(h.modelInputs[0], /TRACKER\.md|ProjectOmega|build server/);
 });
 
-test("switching between two threads in the same project never reuses the other thread's helper", async () => {
+test("a vague dictation in thread B after one in thread A carries nothing from A", async () => {
   const h = createHarness();
-  await h.handlers.reframe({
-    text: "please debug the webhook retry backoff right now",
-    source: "voice",
-    threadId: "thr_alpha_1",
-  });
-  const rSecond = await h.handlers.reframe({
-    text: "please fix the missing VAT line on exported PDFs",
-    source: "voice",
-    threadId: "thr_alpha_2",
-  });
+  await h.dictate("please debug the webhook retry backoff right now", { threadId: "thr_alpha" });
+  await h.dictate(VAGUE, { threadId: "thr_beta" });
 
-  assert.equal(rSecond.warmHit, false);
-  assert.deepEqual(h.spawned, ["thr_helper_1", "thr_helper_2"]);
-  const secondHistory = h.helperTurns.get("thr_helper_2").join("\n");
-  assert.match(secondHistory, /Export PDF invoices/);
-  assert.doesNotMatch(secondHistory, /Stripe webhook/);
-  await h.dispose();
+  assert.match(h.modelInputs[0], /AlphaPayments/);
+  assert.match(h.modelInputs[1], /BetaMusic/);
+  assert.doesNotMatch(h.modelInputs[1], /AlphaPayments|[Ss]tripe|webhook/);
 });
 
-test("consecutive rewrites in the same thread reuse that thread's warm helper", async () => {
+test("a second dictation in the same thread carries nothing from the first", async () => {
   const h = createHarness();
-  const first = await h.handlers.reframe({
-    text: "please debug the webhook retry backoff right now",
-    source: "voice",
-    threadId: "thr_alpha_1",
-  });
-  const second = await h.handlers.reframe({
-    text: "also add idempotency tests for duplicate stripe payloads",
-    source: "voice",
-    threadId: "thr_alpha_1",
-  });
+  await h.dictate("rename the falcon preset to osprey everywhere", { threadId: "thr_beta" });
+  await h.dictate(VAGUE, { threadId: "thr_beta" });
 
-  assert.equal(first.warmHit, false);
-  assert.equal(second.warmHit, true);
-  assert.deepEqual(h.spawned, ["thr_helper_1"]);
-  await h.dispose();
+  assert.match(h.modelInputs[0], /osprey/);
+  assert.doesNotMatch(h.modelInputs[1], /osprey/);
 });
 
-test("new-thread rewrites never reuse a warm helper and delete their ephemeral helper immediately", async () => {
+test("the question at the end of a long agent message reaches the model", async () => {
   const h = createHarness();
-  await h.handlers.reframe({
-    text: "please debug the webhook retry backoff right now",
-    source: "voice",
-    threadId: "thr_alpha_1",
-  });
-  const newOne = await h.handlers.reframe({
-    text: "draft a fresh onboarding plan for a new project",
-    source: "voice",
-    threadId: null,
-    projectId: "proj_beta",
-  });
-  const newTwo = await h.handlers.reframe({
-    text: "summarize my personal errands for tomorrow morning",
-    source: "voice",
-    threadId: null,
-    projectId: null,
-  });
+  await h.dictate("no I meant the other thing, the Falcon one", { threadId: "thr_beta" });
 
-  assert.equal(newOne.warmHit, false);
-  assert.equal(newTwo.warmHit, false);
-  assert.deepEqual(h.spawned, ["thr_helper_1", "thr_helper_2", "thr_helper_3"]);
-  assert.ok(h.deleted.includes("thr_helper_1"));
-  assert.ok(h.deleted.includes("thr_helper_2"));
-  assert.ok(h.deleted.includes("thr_helper_3"));
-  assert.doesNotMatch(h.helperTurns.get("thr_helper_2").join("\n"), /AlphaPayments|Stripe webhook/);
-  assert.doesNotMatch(h.helperTurns.get("thr_helper_3").join("\n"), /AlphaPayments|BetaMusic/);
-  await h.dispose();
+  assert.match(h.modelInputs[0], /Shall I free the scratch drive named Falcon\?/);
 });
 
-test("stale client projectId never overrides the target thread's authoritative project", async () => {
+test("concurrent dictations in two threads each see their own thread only", async () => {
   const h = createHarness();
-  const personalRes = await h.handlers.reframe({
-    text: "organize my personal errands list by time of day",
-    source: "voice",
-    threadId: "thr_personal_1",
-    projectId: "proj_alpha",
-  });
-  assert.equal(personalRes.usedProjectContext, false);
-  const personalPrompt = h.helperTurns.get("thr_helper_1").join("\n");
-  assert.doesNotMatch(personalPrompt, /AlphaPayments|stripe\/webhook\.ts/);
-  assert.match(personalPrompt, /Personal checklist/);
+  await Promise.all([h.dictate(VAGUE, { threadId: "thr_alpha" }), h.dictate(VAGUE, { threadId: "thr_beta" })]);
 
-  const betaRes = await h.handlers.reframe({
-    text: "adjust the reverb wet dry mix for acoustic guitars",
-    source: "voice",
-    threadId: "thr_beta_1",
-    projectId: "proj_alpha",
-  });
-  assert.equal(betaRes.usedProjectContext, true);
-  const betaPrompt = h.helperTurns.get("thr_helper_2").join("\n");
-  assert.match(betaPrompt, /Project: BetaMusic/);
-  assert.doesNotMatch(betaPrompt, /AlphaPayments|stripe\/webhook\.ts/);
-  await h.dispose();
+  const alpha = h.modelInputs.find((input) => input.includes("AlphaPayments"));
+  const beta = h.modelInputs.find((input) => input.includes("BetaMusic"));
+  assert.doesNotMatch(alpha, /BetaMusic|reverb/);
+  assert.doesNotMatch(beta, /AlphaPayments|[Ss]tripe/);
 });
 
-test("concurrent reframe calls for two distinct threads stay strictly isolated", async () => {
+test("a thread's own project wins over the project the client sent", async () => {
   const h = createHarness();
-  const [rAlpha, rBeta] = await Promise.all([
-    h.handlers.reframe({
-      text: "inspect stripe webhook retries and add idempotency check",
-      source: "voice",
-      threadId: "thr_alpha_1",
-    }),
-    h.handlers.reframe({
-      text: "inspect plate reverb tail clipping at high decay",
-      source: "voice",
-      threadId: "thr_beta_1",
-    }),
-  ]);
+  const personal = await h.dictate("organize my errands list by time of day", { threadId: "thr_personal", projectId: "proj_alpha" });
+  const beta = await h.dictate("adjust the wet dry mix for acoustic guitars", { threadId: "thr_beta", projectId: "proj_alpha" });
 
-  assert.equal(rAlpha.warmHit, false);
-  assert.equal(rBeta.warmHit, false);
-  assert.deepEqual(h.spawned, ["thr_helper_1", "thr_helper_2"]);
-  assert.doesNotMatch(h.helperTurns.get("thr_helper_1").join("\n"), /BetaMusic|reverb/);
-  assert.doesNotMatch(h.helperTurns.get("thr_helper_2").join("\n"), /AlphaPayments|Stripe/);
-  await h.dispose();
+  assert.equal(personal.usedProjectContext, false);
+  assert.match(h.modelInputs[0], /Personal checklist/);
+  assert.doesNotMatch(h.modelInputs[0], /AlphaPayments|stripe\/webhook\.ts/);
+  assert.equal(beta.usedProjectContext, true);
+  assert.match(h.modelInputs[1], /BetaMusic/);
+  assert.doesNotMatch(h.modelInputs[1], /AlphaPayments|stripe\/webhook\.ts/);
+});
+
+test("no thread, or one that cannot be read, means no thread context", async () => {
+  const h = createHarness();
+  const unknown = await h.dictate(VAGUE, { threadId: null, projectId: null });
+  const deleted = await h.dictate(VAGUE, { threadId: "thr_deleted", projectId: "proj_alpha" });
+  const newThread = await h.dictate(VAGUE, { threadId: null, projectId: "proj_beta" });
+
+  for (const result of [unknown, deleted]) {
+    assert.equal(result.usedThreadContext, false);
+    assert.equal(result.usedProjectContext, false);
+  }
+  assert.doesNotMatch(h.modelInputs[0] + h.modelInputs[1], /AlphaPayments|BetaMusic|Personal checklist/);
+  assert.equal(newThread.usedThreadContext, false);
+  assert.match(h.modelInputs[2], /BetaMusic/);
+});
+
+test("the backup model gets the same prompt when the first one fails, and a double failure rejects", async () => {
+  const flaky = createHarness({
+    settings: { rewriteModel: "svc/first" },
+    complete: ({ model }) => {
+      if (model === "svc/first") throw new Error("overloaded");
+      return { rewritten_prompt: "from the backup" };
+    },
+  });
+  const result = await flaky.dictate(VAGUE, { threadId: "thr_beta" });
+  assert.equal(result.rewritten, "from the backup");
+  assert.equal(flaky.modelsAsked[0], "svc/first");
+  assert.equal(result.model, flaky.modelsAsked[1]);
+  assert.equal(flaky.modelInputs[0], flaky.modelInputs[1]);
+
+  const down = createHarness({ complete: () => ({ rewritten_prompt: "  " }) });
+  await assert.rejects(down.dictate(VAGUE, { threadId: "thr_beta" }));
+});
+
+test("short voice replies and slash commands stay raw and never reach a model", async () => {
+  const h = createHarness();
+  for (const text of ["looks good to me", "/review the new auth module before the release"]) {
+    const result = await h.dictate(text, { threadId: "thr_beta" });
+    assert.equal(result.skipped, true);
+    assert.equal(result.rewritten, text);
+  }
+  assert.equal(h.modelInputs.length, 0);
 });

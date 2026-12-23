@@ -1,118 +1,113 @@
-// Run `room-cli plugin build` first. Loads the built dist/app.js with a mocked Cloudroom runtime and drives its window.fetch wrapper.
+// Run `room-cli plugin build` first. Loads the built dist/app.js with a mocked Cloudroom runtime and drives its
+// window.fetch wrapper. The mocked recording store has the layout of Cloudroom's `cloudroom-voice` IndexedDB database:
+// audio chunks under [recordingId, n] and the draft the recording belongs to under [recordingId, -1].
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { beforeEach } from "node:test";
 import { pathToFileURL } from "node:url";
 
 const APP = process.env.APP_JS ?? new URL("./dist/app.js", import.meta.url).pathname;
+const JOBS = "/api/v1/system/voice-transcription/jobs";
+const RAW = "please add a dark mode toggle to settings";
+const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
 const calls = [];
 const rpcBodies = [];
-let rpcMode = "ok";
-const jobResponses = new Map();
+let rpcFails = false;
+let nextJobId = "job_1";
+let jobStatus = { status: "completed", text: RAW };
+
 const baseFetch = async (input, init) => {
   const url = typeof input === "string" ? input : input.url ?? String(input);
   calls.push(url);
   if (url.includes("/rpc/reframe")) {
-    if (rpcMode === "fail") return new Response(JSON.stringify({ ok: false, error: { message: "boom" } }), { status: 500, headers: { "content-type": "application/json" } });
+    if (rpcFails) return json({ ok: false, error: { message: "boom" } }, 500);
     const body = JSON.parse(init.body);
     rpcBodies.push(body);
-    return new Response(JSON.stringify({ rewritten: `REWRITTEN: ${body.text}`, skipped: false, providerId: "p", model: "m", warmHit: false }), { headers: { "content-type": "application/json" } });
+    return json({ rewritten: `REWRITTEN: ${body.text}`, skipped: false, model: "m" });
   }
-  if (url.endsWith("/voice-transcription/jobs") && init?.method === "POST") {
-    const nextJobId = jobResponses.get("__nextPostJobId") ?? "job_created";
-    return new Response(JSON.stringify({ id: nextJobId, status: "pending" }), { headers: { "content-type": "application/json" } });
-  }
-  if (url.includes("/voice-transcription/jobs/")) {
-    const id = url.split("/voice-transcription/jobs/")[1].split("?")[0];
-    if (jobResponses.has(id)) {
-      const entry = jobResponses.get(id);
-      const next = Array.isArray(entry) ? entry.shift() : entry;
-      return new Response(JSON.stringify(next), { headers: { "content-type": "application/json" } });
-    }
-  }
-  if (url.includes("voice-transcription")) return new Response(JSON.stringify({ status: "completed", text: "please add a dark mode toggle to settings" }), { headers: { "content-type": "application/json" } });
-  if (url.includes("/__cloud/transcribe") && !url.includes("part=")) {
-    return new Response(JSON.stringify({ text: "chunked voice prompt from originating thread" }), { headers: { "content-type": "application/json" } });
-  }
+  if (url.endsWith("/jobs") && init?.method === "POST") return json({ id: nextJobId, status: "pending" });
+  if (url.includes("voice-transcription")) return json(jobStatus);
+  if (url === "/__cloud/transcribe") return json({ text: RAW });
   return new Response("plain", { headers: { "content-type": "text/plain" } });
 };
 
-let domForms = [];
-let activeElement = null;
-function makeForm({ key, thread = "", voiceActive = false, transcribing = false, focusedPane = false, hasFocus = false }) {
-  const form = {
-    getAttribute(name) {
-      if (name === "data-composer-key") return key;
-      if (name === "data-composer-thread") return thread;
-      if (name === "data-promptbox-voice-active") return voiceActive ? "" : null;
-      return null;
-    },
-    hasAttribute(name) {
-      if (name === "data-promptbox") return true;
-      if (name === "data-composer-thread") return thread !== null;
-      if (name === "data-promptbox-voice-active") return voiceActive;
-      return false;
-    },
-    contains(el) {
-      return hasFocus && el !== null && el === activeElement;
-    },
-    closest(sel) {
-      if (sel.includes("data-promptbox")) return form;
-      if (sel.includes("data-split-pane-id") && focusedPane) {
-        return { getAttribute: (n) => (n === "data-focused" ? "true" : "pane_1") };
-      }
-      return null;
-    },
-    querySelector(sel) {
-      if (transcribing && sel.includes("Cancel transcription")) return {};
-      return null;
-    },
-  };
-  return form;
+// `null` means Cloudroom has not created the database.
+let recordings = new Map();
+let storeCreated = false;
+const settle = (request, result) => queueMicrotask(() => { request.result = result; request.onsuccess?.(); });
+globalThis.indexedDB = {
+  open(name) {
+    assert.equal(name, "cloudroom-voice");
+    const request = {};
+    if (recordings === null) {
+      let aborted = false;
+      request.transaction = { abort: () => { aborted = true; } };
+      queueMicrotask(() => {
+        request.onupgradeneeded?.();
+        if (aborted) { request.error = new Error("AbortError"); request.onerror?.(); return; }
+        storeCreated = true;
+        settle(request, { transaction() { throw new Error("NotFoundError: no such object store"); }, close() {} });
+      });
+      return request;
+    }
+    const entries = recordings;
+    settle(request, {
+      close() {},
+      transaction: () => ({
+        objectStore: () => ({
+          get(key) { const r = {}; settle(r, entries.get(JSON.stringify(key))); return r; },
+          getAllKeys() { const r = {}; settle(r, [...entries.keys()].map((key) => JSON.parse(key))); return r; },
+        }),
+      }),
+    });
+    return request;
+  },
+};
+function record(id, draftScope) {
+  recordings.set(JSON.stringify([id, 0]), "audio");
+  if (draftScope) recordings.set(JSON.stringify([id, -1]), { draftScope });
 }
+const threadDraft = (threadId) => ({ kind: "thread", projectId: "proj_x", threadId });
 
+// What the user is looking at: a focused, voice-active composer of `threadId`, as Cloudroom renders it.
+let visibleThread = null;
+function look(threadId) {
+  visibleThread = threadId;
+  window.location.pathname = `/threads/${threadId}`;
+}
+const visibleComposer = () => ({
+  getAttribute: (name) => ({ "data-composer-key": `thread/${visibleThread}`, "data-composer-thread": visibleThread })[name] ?? null,
+  hasAttribute: () => true,
+  contains: () => true,
+  closest: () => null,
+  querySelector: () => null,
+});
 globalThis.document = {
-  get activeElement() {
-    return activeElement;
-  },
-  querySelectorAll(sel) {
-    if (sel.includes("data-promptbox")) return domForms;
-    return [];
-  },
-  querySelector(sel) {
-    if (sel.includes("data-promptbox-voice-active")) return domForms.find((f) => f.hasAttribute("data-promptbox-voice-active")) ?? null;
-    if (sel.includes("data-promptbox")) return domForms[0] ?? null;
-    return null;
-  },
+  activeElement: null,
+  querySelectorAll: () => (visibleThread ? [visibleComposer()] : []),
+  querySelector: () => (visibleThread ? visibleComposer() : null),
 };
 globalThis.window = globalThis;
 globalThis.location = { pathname: "/" };
 window.fetch = baseFetch;
-window.setTimeout = setTimeout; window.clearTimeout = clearTimeout;
 
 let registration;
 let customization;
 let currentComposer = null;
-const pendingEffects = [];
-const activeCleanups = [];
+const effects = [];
+const cleanups = [];
 const reactStub = {
-  useEffect(fn) {
-    pendingEffects.push(fn);
-  },
-  useRef(init) {
-    return { current: init };
-  },
-  useSyncExternalStore(_sub, getSnap) {
-    return getSnap();
-  },
+  useEffect: (fn) => effects.push(fn),
+  useRef: (init) => ({ current: init }),
+  useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
 };
 const sdkStub = {
   definePluginApp: (setup) => ({ setup, __roomPluginApp: true }),
   useComposer: () => currentComposer,
   useSettings: () => ({ values: { autoReframeVoice: true, minVoiceWords: 5 }, isLoading: false }),
 };
-const jsxStub = { jsx: () => null, jsxs: () => null, Fragment: "fragment" };
 globalThis.__roomPluginRuntime = new Proxy(
-  { react: reactStub, pluginSdkApp: sdkStub, jsxRuntime: jsxStub },
+  { react: reactStub, pluginSdkApp: sdkStub, jsxRuntime: { jsx: () => null, jsxs: () => null, Fragment: "fragment" } },
   { get: (t, k) => t[k] ?? sdkStub },
 );
 
@@ -121,274 +116,145 @@ mod.default.setup({
   contentScripts: { register: (r) => { registration = r; } },
   composer: { customize: (c) => { customization = c; } },
 });
-const ctrl = new AbortController();
-const dispose = await registration.mount({ signal: ctrl.signal, pluginId: "voice-prompt", generation: 1 });
+let controller = new AbortController();
+let dispose = await registration.mount({ signal: controller.signal, pluginId: "voice-prompt", generation: 1 });
 
-function flushEffects() {
-  const cleanups = [];
-  while (pendingEffects.length > 0) {
-    const fn = pendingEffects.shift();
-    const cleanup = fn();
+function mountComposer(key, scope, text = "") {
+  currentComposer = {
+    key, scope, text, draft: { text, mentions: [] }, isEmpty: !text, isSubmitting: false,
+    onSubmitted: () => () => {}, setInputLock() {}, setTextEffect() {}, replace() {}, focus() {},
+  };
+  customization.banners[0].component();
+  while (effects.length > 0) {
+    const cleanup = effects.shift()();
     if (typeof cleanup === "function") cleanups.push(cleanup);
   }
-  activeCleanups.push(...cleanups);
-  return cleanups;
+  return currentComposer;
 }
 
-function unmountAll() {
-  while (activeCleanups.length > 0) activeCleanups.pop()();
-  domForms = [];
-  activeElement = null;
+function startJob(jobId, clientId) {
+  nextJobId = jobId;
+  const body = new FormData();
+  if (clientId) body.set("clientId", clientId);
+  return window.fetch(JOBS, { method: "POST", body });
 }
+const poll = async (jobId) => (await window.fetch(`${JOBS}/${jobId}`)).json();
 
-function makeComposer({ key, scope, text = "" }) {
-  return {
-    key,
-    scope,
-    text,
-    draft: { text, mentions: [] },
-    isEmpty: text.trim().length === 0,
-    isSubmitting: false,
-    onSubmitted: () => () => {},
-  };
-}
+beforeEach(() => {
+  while (cleanups.length > 0) cleanups.pop()();
+  calls.length = 0;
+  rpcBodies.length = 0;
+  rpcFails = false;
+  recordings = new Map();
+  storeCreated = false;
+  visibleThread = null;
+  window.location.pathname = "/";
+  jobStatus = { status: "completed", text: RAW };
+});
 
 test("non-voice requests pass through untouched, with no RPC", async () => {
-  calls.length = 0;
   const res = await window.fetch("/api/v1/threads/thr_1/messages");
   assert.equal(await res.text(), "plain");
   assert.deepEqual(calls, ["/api/v1/threads/thr_1/messages"]);
 });
 
-test("a completed voice transcription is rewritten through the plugin RPC", async () => {
-  calls.length = 0;
-  const res = await window.fetch("/api/v1/system/voice-transcription/jobs/job_1");
-  const body = await res.json();
-  assert.equal(body.text, "REWRITTEN: please add a dark mode toggle to settings");
+test("a completed transcription is rewritten, and a failed rewrite returns the raw transcript", async () => {
+  const body = await poll("job_ok");
+  assert.equal(body.text, `REWRITTEN: ${RAW}`);
   assert.equal(body.status, "completed");
-  assert.deepEqual(calls, ["/api/v1/system/voice-transcription/jobs/job_1", "/api/v1/plugins/voice-prompt/rpc/reframe"]);
-});
 
-test("a failed RPC returns the raw transcript", async () => {
-  rpcMode = "fail";
-  const res = await window.fetch("/api/v1/system/voice-transcription/jobs/job_2");
-  assert.equal((await res.json()).text, "please add a dark mode toggle to settings");
-  rpcMode = "ok";
+  rpcFails = true;
+  assert.equal((await poll("job_ko")).text, RAW);
 });
 
 test("chunk uploads (?part=) are not rewritten", async () => {
-  calls.length = 0;
-  await window.fetch("/__cloud/transcribe?key=k&part=0");
+  await window.fetch("/__cloud/transcribe?key=k&part=0", { method: "POST" });
   assert.deepEqual(calls, ["/__cloud/transcribe?key=k&part=0"]);
 });
 
-test("switching threads while a transcription job polls keeps the originating threadId", async () => {
-  unmountAll();
-  rpcBodies.length = 0;
-  window.location.pathname = "/threads/thr_A";
-  domForms = [makeForm({ key: "thread/thr_A", thread: "thr_A", voiceActive: true, transcribing: true })];
-  jobResponses.set("__nextPostJobId", "job_switch_1");
-  jobResponses.set("job_switch_1", [
-    { id: "job_switch_1", status: "pending" },
-    { id: "job_switch_1", status: "completed", text: "fix the authentication retry loop in thread A" },
-  ]);
-
-  await window.fetch("/api/v1/system/voice-transcription/jobs", { method: "POST" });
-
-  // User switches to Thread B before polling finishes.
-  window.location.pathname = "/threads/thr_B";
-  domForms = [makeForm({ key: "thread/thr_B", thread: "thr_B", focusedPane: true })];
-
-  await window.fetch("/api/v1/system/voice-transcription/jobs/job_switch_1");
-  await window.fetch("/api/v1/system/voice-transcription/jobs/job_switch_1");
-
-  assert.equal(rpcBodies.length, 1);
+test("leaving thread A while recording keeps A, even when B's composer is recording by then", async () => {
+  record(1000, threadDraft("thr_A"));
+  look("thr_B");
+  await startJob("job_left", "1000");
+  await poll("job_left");
   assert.equal(rpcBodies[0].threadId, "thr_A");
-  unmountAll();
 });
 
-test("split pane voice-active composer wins over another pane that has draft text", async () => {
-  unmountAll();
-  rpcBodies.length = 0;
-  const ActionBtn = customization.actions[0].component;
-  const Banner = customization.banners[0].component;
+test("concurrent recordings keep their own threads when they finish out of order", async () => {
+  record(1001, threadDraft("thr_A"));
+  look("thr_A");
+  await startJob("job_A", "1001");
+  record(1002, threadDraft("thr_B"));
+  look("thr_B");
+  await startJob("job_B", "1002");
 
-  currentComposer = makeComposer({ key: "thread/thr_B", scope: { kind: "thread", threadId: "thr_B" }, text: "" });
-  ActionBtn();
-  Banner();
-  flushEffects();
-
-  await new Promise((r) => setTimeout(r, 10));
-
-  // Pane A has draft text and updates later; it must not hijack voice initiated in Pane B.
-  currentComposer = makeComposer({ key: "thread/thr_A", scope: { kind: "thread", threadId: "thr_A" }, text: "unfinished draft in pane A" });
-  ActionBtn();
-  Banner();
-  flushEffects();
-
-  window.location.pathname = "/threads/thr_B";
-  domForms = [
-    makeForm({ key: "thread/thr_A", thread: "thr_A", voiceActive: false }),
-    makeForm({ key: "thread/thr_B", thread: "thr_B", voiceActive: true, transcribing: true }),
-  ];
-
-  jobResponses.set("job_split_1", { id: "job_split_1", status: "completed", text: "update the sidebar filter in pane B" });
-  await window.fetch("/api/v1/system/voice-transcription/jobs/job_split_1");
-
-  assert.equal(rpcBodies.length, 1);
-  assert.equal(rpcBodies[0].threadId, "thr_B");
-  unmountAll();
+  await poll("job_B");
+  await poll("job_A");
+  assert.deepEqual(rpcBodies.map((body) => body.threadId), ["thr_B", "thr_A"]);
 });
 
-test("chunked __cloud/transcribe keeps the originating thread across thread switches", async () => {
-  unmountAll();
-  rpcBodies.length = 0;
-  window.location.pathname = "/threads/thr_chunk_A";
-  domForms = [makeForm({ key: "thread/thr_chunk_A", thread: "thr_chunk_A", voiceActive: true, transcribing: true })];
-
-  await window.fetch("/__cloud/transcribe?key=chk_1&part=0", { method: "POST" });
-
-  window.location.pathname = "/threads/thr_chunk_B";
-  domForms = [makeForm({ key: "thread/thr_chunk_B", thread: "thr_chunk_B", focusedPane: true })];
-
-  await window.fetch("/__cloud/transcribe", {
-    method: "POST",
-    body: JSON.stringify({ action: "transcribe", key: "chk_1", parts: 1 }),
-  });
-
-  assert.equal(rpcBodies.length, 1);
-  assert.equal(rpcBodies[0].threadId, "thr_chunk_A");
-  unmountAll();
+test("a retry after a page reload still goes to the recording's thread", async () => {
+  record(1003, threadDraft("thr_A"));
+  look("thr_B");
+  await startJob("job_retry", "1003-1797949000000");
+  await poll("job_retry");
+  assert.equal(rpcBodies[0].threadId, "thr_A");
 });
 
-test("concurrent transcription jobs in two threads stay bound to their own threads", async () => {
-  unmountAll();
-  rpcBodies.length = 0;
-
-  window.location.pathname = "/threads/thr_first";
-  domForms = [makeForm({ key: "thread/thr_first", thread: "thr_first", voiceActive: true, transcribing: true })];
-  jobResponses.set("__nextPostJobId", "job_c1");
-  await window.fetch("/api/v1/system/voice-transcription/jobs", { method: "POST" });
-
-  window.location.pathname = "/threads/thr_second";
-  domForms = [makeForm({ key: "thread/thr_second", thread: "thr_second", voiceActive: true, transcribing: true })];
-  jobResponses.set("__nextPostJobId", "job_c2");
-  await window.fetch("/api/v1/system/voice-transcription/jobs", { method: "POST" });
-
-  // Complete out of order: second finishes while user is in first, first finishes while user is in second.
-  jobResponses.set("job_c2", { id: "job_c2", status: "completed", text: "prompt recorded inside second thread" });
-  jobResponses.set("job_c1", { id: "job_c1", status: "completed", text: "prompt recorded inside first thread" });
-
-  window.location.pathname = "/threads/thr_first";
-  domForms = [makeForm({ key: "thread/thr_first", thread: "thr_first", focusedPane: true })];
-  await window.fetch("/api/v1/system/voice-transcription/jobs/job_c2");
-
-  window.location.pathname = "/threads/thr_second";
-  domForms = [makeForm({ key: "thread/thr_second", thread: "thr_second", focusedPane: true })];
-  await window.fetch("/api/v1/system/voice-transcription/jobs/job_c1");
-
-  assert.equal(rpcBodies.length, 2);
-  assert.equal(rpcBodies[0].threadId, "thr_second");
-  assert.equal(rpcBodies[1].threadId, "thr_first");
-  unmountAll();
+test("a request without a recording id uses the only recording there is", async () => {
+  record(1001, threadDraft("thr_A"));
+  look("thr_B");
+  await window.fetch("/__cloud/transcribe", { method: "POST", body: JSON.stringify({ action: "transcribe", key: "k", parts: 1 }) });
+  await poll("job_started_before_a_plugin_reload");
+  assert.deepEqual(rpcBodies.map((body) => body.threadId), ["thr_A", "thr_A"]);
 });
 
-test("clientId retry binding preserves originating thread after job failure and thread switch", async () => {
-  unmountAll();
-  rpcBodies.length = 0;
-
-  window.location.pathname = "/threads/thr_retry_A";
-  domForms = [makeForm({ key: "thread/thr_retry_A", thread: "thr_retry_A", voiceActive: true, transcribing: true })];
-  jobResponses.set("__nextPostJobId", "job_fail_1");
-  jobResponses.set("job_fail_1", { id: "job_fail_1", status: "failed", error: { message: "timeout" } });
-
-  const firstForm = new FormData();
-  firstForm.set("clientId", "42");
-  await window.fetch("/api/v1/system/voice-transcription/jobs", { method: "POST", body: firstForm });
-  await window.fetch("/api/v1/system/voice-transcription/jobs/job_fail_1");
-
-  // User switches to Thread B, then clicks Retry from toast (no composer is voice-active).
-  window.location.pathname = "/threads/thr_retry_B";
-  domForms = [makeForm({ key: "thread/thr_retry_B", thread: "thr_retry_B", hasFocus: true, focusedPane: true })];
-  jobResponses.set("__nextPostJobId", "job_retry_2");
-  jobResponses.set("job_retry_2", { id: "job_retry_2", status: "completed", text: "retried voice message from thread A" });
-
-  const retryForm = new FormData();
-  retryForm.set("clientId", "42-1797949000");
-  await window.fetch("/api/v1/system/voice-transcription/jobs", { method: "POST", body: retryForm });
-  await window.fetch("/api/v1/system/voice-transcription/jobs/job_retry_2");
-
-  assert.equal(rpcBodies.length, 1);
-  assert.equal(rpcBodies[0].threadId, "thr_retry_A");
-  unmountAll();
+test("when the recording's thread is not known, no thread is guessed", async () => {
+  look("thr_B");
+  const cases = {
+    "several recordings and no id": () => { record(1001, threadDraft("thr_A")); record(1002, threadDraft("thr_B")); },
+    "no recording left": () => {},
+    "a recording saved without its draft": () => record(1001, null),
+    "a draft that is not a thread": () => record(1001, { kind: "automation-edit", automationId: "auto_1" }),
+    "a draft Cloudroom changed the shape of": () => record(1001, { kind: "thread", id: "thr_A" }),
+    "no recording database": () => { recordings = null; },
+  };
+  for (const [name, arrange] of Object.entries(cases)) {
+    recordings = new Map();
+    rpcBodies.length = 0;
+    arrange();
+    await window.fetch("/__cloud/transcribe", { method: "POST" });
+    assert.equal(rpcBodies[0].threadId, null, name);
+    assert.equal(rpcBodies[0].projectId, null, name);
+  }
+  assert.equal(storeCreated, false, "creating Cloudroom's database would leave it without its object store");
 });
 
-test("unbound background retry or post-reload poll never borrows the currently focused thread", async () => {
-  unmountAll();
-  rpcBodies.length = 0;
-
-  window.location.pathname = "/threads/thr_other_B";
-  domForms = [makeForm({ key: "thread/thr_other_B", thread: "thr_other_B", hasFocus: true, focusedPane: true })];
-  jobResponses.set("job_unbound_1", { id: "job_unbound_1", status: "completed", text: "recovered voice transcript after reload" });
-
-  await window.fetch("/api/v1/system/voice-transcription/jobs/job_unbound_1");
-
-  assert.equal(rpcBodies.length, 1);
+test("a dictation for a new thread uses that composer's project, and no thread", async () => {
+  mountComposer("thread/thr_B", { kind: "thread", threadId: "thr_B" });
+  mountComposer("new", { kind: "new-thread", projectId: "proj_picked" });
+  record(1004, { kind: "new-thread" });
+  look("thr_B");
+  await startJob("job_new", "1004");
+  await poll("job_new");
   assert.equal(rpcBodies[0].threadId, null);
-  assert.equal(rpcBodies[0].projectId, null);
-  unmountAll();
+  assert.equal(rpcBodies[0].projectId, "proj_picked");
 });
 
-test("single-POST __cloud/transcribe captures originating thread before thread switch", async () => {
-  unmountAll();
-  rpcBodies.length = 0;
-
-  window.location.pathname = "/threads/thr_single_A";
-  domForms = [makeForm({ key: "thread/thr_single_A", thread: "thr_single_A", voiceActive: true, transcribing: true })];
-
-  const singleForm = new FormData();
-  singleForm.set("file", new Blob(["audio"]), "voice.webm");
-  const pending = window.fetch("/__cloud/transcribe", { method: "POST", body: singleForm });
-
-  // Switch threads immediately while single-POST is still in flight.
-  window.location.pathname = "/threads/thr_single_B";
-  domForms = [makeForm({ key: "thread/thr_single_B", thread: "thr_single_B", hasFocus: true, focusedPane: true })];
-
-  await pending;
-
-  assert.equal(rpcBodies.length, 1);
-  assert.equal(rpcBodies[0].threadId, "thr_single_A");
-  unmountAll();
-});
-
-test("unmounting a banner-only composer does not leave a zombie thread entry", async () => {
-  unmountAll();
-  rpcBodies.length = 0;
-  const Banner = customization.banners[0].component;
-
-  currentComposer = makeComposer({ key: "thread/thr_old", scope: { kind: "thread", threadId: "thr_old" }, text: "old draft" });
-  Banner();
-  const bannerCleanups = flushEffects();
-  for (const fn of bannerCleanups) fn();
-  activeCleanups.length = 0;
-
-  window.location.pathname = "/threads/thr_new";
-  domForms = [];
-  jobResponses.set("job_zombie_1", { id: "job_zombie_1", status: "completed", text: "add keyboard shortcut for the new thread" });
-  await window.fetch("/api/v1/system/voice-transcription/jobs/job_zombie_1");
-
-  assert.equal(rpcBodies.length, 1);
-  assert.equal(rpcBodies[0].threadId, "thr_new");
-  unmountAll();
+test("typed prompts use their composer's own scope, and never the thread in the address bar", async () => {
+  look("thr_B");
+  const rewrite = (scope) =>
+    customization.plusMenu[0].run({ composer: mountComposer("typed", scope, "tidy up the settings page please") });
+  await rewrite({ kind: "thread", threadId: "thr_A" });
+  await rewrite({ kind: "some-future-kind" });
+  assert.deepEqual(rpcBodies.map((body) => body.threadId), ["thr_A", null]);
 });
 
 test("after unmount, a wrapper that could not be unhooked only passes requests on", async () => {
-  const outer = window.fetch;            // simulate another script wrapping fetch on top of ours
-  window.fetch = (i, n) => outer(i, n);
-  ctrl.abort();
+  const outer = window.fetch; // another script wrapped fetch on top of ours
+  window.fetch = (input, init) => outer(input, init);
+  controller.abort();
   dispose?.();
-  calls.length = 0;
-  const res = await window.fetch("/api/v1/system/voice-transcription/jobs/job_3");
-  assert.equal((await res.json()).text, "please add a dark mode toggle to settings");
-  assert.deepEqual(calls, ["/api/v1/system/voice-transcription/jobs/job_3"]);
+  assert.equal((await poll("job_3")).text, RAW);
+  assert.deepEqual(calls, [`${JOBS}/job_3`]);
 });
