@@ -9,7 +9,7 @@ For typed prompts, it adds a sparkle button next to **Send** that rewrites the d
 - **Voice Mode transcripts.** When Cloudroom finishes a transcription, the plugin rewrites it before the text reaches the composer. A banner shows the progress and offers **Undo to raw**.
 - **Short replies stay raw.** Voice transcripts under 5 words ("yes", "looks good") and messages that start with a `/command` or `!command` go through unchanged.
 - **Typed prompts.** Click the sparkle button next to **Send** to rewrite and send. Shift-click it, or use **Reframe + Sharpen draft (preview)** in the **+** menu, to rewrite without sending. The **Send** menu has **Reframe + Sharpen & Send**.
-- **Failure keeps your text.** If the rewrite fails, your original words stay in the composer and a banner says why. A voice rewrite gives up after 55 seconds.
+- **Failure keeps your text.** If the rewrite fails, your original words stay in the composer and a banner says why. A rewrite gives up after 55 seconds.
 
 ## Requirements
 
@@ -52,6 +52,8 @@ Open them in **Settings > Plugins > Voice Prompt**, or use `room-cli plugin conf
 
 `room-cli settings ai-services` lists the services that can answer. If `rewriteModel` fails, the plugin tries `claude-code/claude-haiku-5-5` once with the same prompt.
 
+Versions up to 0.6.0 rewrote with an agent thread, by default on Gemini through Antigravity. Their `routingMode`, `providerId`, and `model` settings no longer do anything: set `rewriteModel` instead. Antigravity cannot be used here, because it does not offer Cloudroom's stateless completions.
+
 Example, to use the cheaper model all the time:
 
 ```sh
@@ -71,7 +73,7 @@ The plugin skips dot files such as `.env`, lock files, and binary assets.
 
 Every rewrite is one stateless request through Cloudroom's `experimental_aiServices.complete`. No agent thread is started, so the model has no tools, no history of earlier rewrites, and none of your global instructions, memory, or MCP servers. Those describe your other projects, and a vague dictation would be filled in from them.
 
-A voice transcript belongs to the thread its recording was started in, even if you switch threads, retry it later, or reload the page. The plugin reads that thread from Cloudroom's own recording store. When the store does not say, the rewrite gets no thread context. The plugin never guesses from the focused composer or the address bar.
+A voice transcript belongs to the thread its recording was started in, even if you switch threads, retry it later, or reload the page. The plugin reads that thread from Cloudroom's own recording store. When the store does not say, the rewrite gets no thread context. The plugin never guesses from the focused composer, the address bar, or another recording. **Undo to raw** shows up only in the thread the recording belongs to.
 
 The request uses your own account with that service, so it counts against your plan.
 

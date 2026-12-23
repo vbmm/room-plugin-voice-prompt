@@ -19866,7 +19866,8 @@ var rpcContract = defineRpcContract({
     })
   }
 });
-var MODEL_TIMEOUT_MS = 22e3;
+var MODEL_TIMEOUT_MS = 35e3;
+var REWRITE_TIMEOUT_MS = 5e4;
 var configSchema = external_exports.object({
   autoReframeVoice: external_exports.boolean().catch(true),
   minVoiceWords: external_exports.number().min(0).catch(DEFAULT_MIN_VOICE_WORDS),
@@ -20057,6 +20058,7 @@ ${manifest.text}`);
     return { projectName, projectSummary };
   }
   async function rewrite(prompt, model, reasoningEffort) {
+    const deadline = Date.now() + REWRITE_TIMEOUT_MS;
     let lastError;
     for (const candidate of /* @__PURE__ */ new Set([model, BACKUP_MODEL])) {
       try {
@@ -20065,7 +20067,7 @@ ${manifest.text}`);
           outputSchema: REWRITE_SCHEMA,
           model: candidate,
           reasoningEffort,
-          timeoutMs: MODEL_TIMEOUT_MS
+          timeoutMs: Math.min(MODEL_TIMEOUT_MS, deadline - Date.now())
         });
         const rewritten = typeof answer.rewritten_prompt === "string" ? answer.rewritten_prompt.trim() : "";
         if (!rewritten) throw new Error("The model returned an empty rewrite.");

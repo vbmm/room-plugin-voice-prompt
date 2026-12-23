@@ -144,7 +144,9 @@ function bannerText(key, scope, text) {
   mountComposer(key, scope, text);
   const read = (node) =>
     typeof node === "string" ? node : Array.isArray(node) ? node.map(read).join("") : node ? read(node.props.children) : "";
-  return read(customization.banners[0].component());
+  const banner = read(customization.banners[0].component());
+  effects.length = 0;
+  return banner;
 }
 
 function startJob(jobId, clientId) {
@@ -263,6 +265,8 @@ test("typed prompts use their composer's own scope, and never the thread in the 
 test("a rewrite made for thread A offers its Undo in A only, whatever thread B's draft looks like", async () => {
   const inA = { kind: "thread", threadId: "thr_A" };
   const inB = { kind: "thread", threadId: "thr_B" };
+  const dictated = "fix the login redirect, and run the tests before finishing";
+  jobStatus = { status: "completed", text: dictated };
   record(1005, threadDraft("thr_A"));
   await startJob("job_undo_A", "1005");
   const rewritten = (await poll("job_undo_A")).text;
@@ -270,7 +274,7 @@ test("a rewrite made for thread A offers its Undo in A only, whatever thread B's
   await startJob("job_undo_C", "1006");
   await poll("job_undo_C");
 
-  assert.equal(bannerText("undo-B", inB, `In this thread, ${RAW}`), "");
+  assert.equal(bannerText("undo-B", inB, "rename the settings page, and run the tests before finishing"), "");
   assert.equal(bannerText("undo-B", inB, rewritten), "");
   assert.match(bannerText("undo-A", inA, rewritten), /Undo to raw/);
 });

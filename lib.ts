@@ -97,16 +97,7 @@ function normalizeWhitespace(input: string): string {
 
 export function draftContainsTranscript(draftText: string, transcript: string): boolean {
   const normTranscript = normalizeWhitespace(transcript);
-  if (!normTranscript) return false;
-  const normDraft = normalizeWhitespace(draftText);
-  if (!normDraft) return false;
-  if (normDraft.includes(normTranscript)) return true;
-  if (normTranscript.length >= 24) {
-    const head = normTranscript.slice(0, 24);
-    const tail = normTranscript.slice(-24);
-    return normDraft.includes(head) || normDraft.includes(tail);
-  }
-  return false;
+  return normTranscript !== "" && normalizeWhitespace(draftText).includes(normTranscript);
 }
 
 // A message that opens with a slash or bang command is addressed to that command, so it stays verbatim.

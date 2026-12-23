@@ -17,12 +17,13 @@ import {
   isVoiceTranscriptionUrl,
   parseRecordingId,
   shouldAutoReframeVoice,
+  type VoiceDraft,
 } from "./lib";
 import { readVoiceDraft } from "./voice-recordings";
 
 interface VoiceRewriteRecord {
   id: number;
-  composerKey: string | null;
+  draft: VoiceDraft | null;
   rawText: string;
   rewrittenText: string;
   at: number;
@@ -40,6 +41,7 @@ interface MountedComposer extends ComposerContext {
 
 // Where a voice transcript will land. All null when Cloudroom does not say which draft the recording belongs to.
 interface VoiceTarget extends ComposerContext {
+  draft: VoiceDraft | null;
   composerKey: string | null;
 }
 
@@ -63,9 +65,8 @@ const IDLE_STATE: ComposerReframeState = {
   abortController: null,
 };
 
-const VOICE_RPC_TIMEOUT_MS = 55_000;
+const RPC_TIMEOUT_MS = 55_000;
 const VOICE_ERROR_STICKY_MS = 10_000;
-const VOICE_REWRITE_MAX_ENTRIES = 32;
 
 const mountedComposers = new Map<symbol, MountedComposer>();
 let settingsSnapshot: { loaded: boolean; autoReframeVoice: boolean; minVoiceWords: number } = {
@@ -74,38 +75,32 @@ let settingsSnapshot: { loaded: boolean; autoReframeVoice: boolean; minVoiceWord
   minVoiceWords: DEFAULT_MIN_VOICE_WORDS,
 };
 
+const UNKNOWN_TARGET: VoiceTarget = { draft: null, composerKey: null, projectId: null, threadId: null };
+
+function writesTo(composer: Pick<MountedComposer, "kind" | "threadId">, draft: VoiceDraft): boolean {
+  return draft.kind === "thread"
+    ? composer.kind === "thread" && composer.threadId === draft.threadId
+    : composer.kind === "new-thread";
+}
+
 async function resolveVoiceTarget(recordingId: number | null): Promise<VoiceTarget> {
-  const draft = await readVoiceDraft(recordingId);
-  if (!draft) return { composerKey: null, projectId: null, threadId: null };
-  const composers = [...mountedComposers.values()].filter((composer) =>
-    draft.kind === "thread"
-      ? composer.kind === "thread" && composer.threadId === draft.threadId
-      : composer.kind === "new-thread",
-  );
+  const draft = recordingId === null ? null : await readVoiceDraft(recordingId);
+  if (!draft) return UNKNOWN_TARGET;
+  const composers = [...mountedComposers.values()].filter((composer) => writesTo(composer, draft));
   const composerKey = composers[0]?.key ?? null;
-  if (draft.kind === "thread") return { composerKey, projectId: null, threadId: draft.threadId };
+  if (draft.kind === "thread") return { draft, composerKey, projectId: null, threadId: draft.threadId };
   const projectIds = new Set(composers.map((composer) => composer.projectId));
-  return { composerKey, projectId: projectIds.size === 1 ? composers[0].projectId : null, threadId: null };
+  return { draft, composerKey, projectId: projectIds.size === 1 ? composers[0].projectId : null, threadId: null };
 }
 
 let nextVoiceId = 1;
-const voiceRewritesByComposer = new Map<string, VoiceRewriteRecord>();
-let unscopedVoiceRewrite: VoiceRewriteRecord | null = null;
+let voiceRewrites: VoiceRewriteRecord[] = [];
 const voiceListeners = new Set<() => void>();
 
-function emitVoiceRewrite(composerKey: string | null, rawText: string, rewrittenText: string): void {
+function emitVoiceRewrite(draft: VoiceDraft | null, rawText: string, rewrittenText: string): void {
   const now = Date.now();
-  const record: VoiceRewriteRecord = { id: nextVoiceId++, composerKey, rawText, rewrittenText, at: now };
-  if (composerKey) {
-    voiceRewritesByComposer.set(composerKey, record);
-    if (voiceRewritesByComposer.size > VOICE_REWRITE_MAX_ENTRIES) {
-      for (const [k, v] of voiceRewritesByComposer) {
-        if (now - v.at > VOICE_FRESHNESS_MS * 2) voiceRewritesByComposer.delete(k);
-      }
-    }
-  } else {
-    unscopedVoiceRewrite = record;
-  }
+  voiceRewrites = voiceRewrites.filter((record) => now - record.at <= VOICE_FRESHNESS_MS);
+  voiceRewrites.push({ id: nextVoiceId++, draft, rawText, rewrittenText, at: now });
   voiceListeners.forEach((fn) => fn());
 }
 
@@ -114,11 +109,16 @@ const subscribeVoice = (listener: () => void) => {
   return () => voiceListeners.delete(listener);
 };
 
-function getVoiceRewriteForComposer(key: string): VoiceRewriteRecord | null {
-  const scoped = voiceRewritesByComposer.get(key) ?? null;
-  if (!unscopedVoiceRewrite) return scoped;
-  if (!scoped) return unscopedVoiceRewrite;
-  return unscopedVoiceRewrite.id > scoped.id ? unscopedVoiceRewrite : scoped;
+// The newest rewrite that landed in this composer. One made for another draft never counts, even when the texts match:
+// its Undo would bring that other draft's words here.
+function findVoiceRewrite(
+  composer: Pick<MountedComposer, "kind" | "threadId">,
+  text: string,
+): VoiceRewriteRecord | null {
+  const landed = voiceRewrites.filter(
+    ({ draft, rewrittenText }) => (!draft || writesTo(composer, draft)) && draftContainsTranscript(text, rewrittenText),
+  );
+  return landed.at(-1) ?? null;
 }
 
 let nextRunId = 1;
@@ -169,13 +169,13 @@ function requestRecordingId(init?: RequestInit): number | null {
 // Set from the content script's context, so the RPC path follows the id Cloudroom installed the plugin under.
 let pluginId = "voice-prompt";
 
-async function callPluginRpc<T>(method: string, input: unknown, signal?: AbortSignal): Promise<T> {
+async function callPluginRpc<T>(method: string, input: unknown, signal: AbortSignal): Promise<T> {
   const res = await fetch(`/api/v1/plugins/${encodeURIComponent(pluginId)}/rpc/${method}`, {
     method: "POST",
     credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
-    signal,
+    signal: AbortSignal.any([signal, AbortSignal.timeout(RPC_TIMEOUT_MS)]),
   });
   const body = (await res.json().catch(() => null)) as
     | { ok: true; result: T }
@@ -414,16 +414,16 @@ function ReframeActionButton() {
 function VoicePromptBanner() {
   const composer = useComposer();
   const { values, isLoading } = useSettings();
+  const { projectId, threadId } = resolveComposerContext(composer);
+  const { kind } = composer.scope;
   const voiceRewrite = useSyncExternalStore(
     subscribeVoice,
-    () => getVoiceRewriteForComposer(composer.key),
+    () => findVoiceRewrite({ kind, threadId }, composer.text),
     () => null,
   );
   const state = useComposerReframeState(composer.key);
   const handledVoiceId = useRef<number>(0);
 
-  const { projectId, threadId } = resolveComposerContext(composer);
-  const { kind } = composer.scope;
   useEffect(() => {
     const mount = Symbol(composer.key);
     mountedComposers.set(mount, { key: composer.key, kind, projectId, threadId });
@@ -469,7 +469,6 @@ function VoicePromptBanner() {
     if (!voiceRewrite) return;
     if (voiceRewrite.id === handledVoiceId.current) return;
     if (Date.now() - voiceRewrite.at > VOICE_FRESHNESS_MS) return;
-    if (!draftContainsTranscript(composer.text, voiceRewrite.rewrittenText)) return;
 
     handledVoiceId.current = voiceRewrite.id;
     setComposerState(composer.key, {
@@ -481,7 +480,7 @@ function VoicePromptBanner() {
       runId: nextRunId++,
       abortController: null,
     });
-  }, [voiceRewrite, composer.key, composer.text]);
+  }, [voiceRewrite, composer.key]);
 
   if (state.status === "idle") return null;
 
@@ -536,7 +535,12 @@ export default definePluginApp((app) => {
 
       const reframeVoiceResponse = async (
         response: Response,
-        options: { target: Promise<VoiceTarget> | null; jobId: string | null; isJobCreation: boolean },
+        options: {
+          target: Promise<VoiceTarget> | null;
+          jobId: string | null;
+          isJobCreation: boolean;
+          recordingSignal: AbortSignal | null;
+        },
       ): Promise<Response> => {
         if (!response.ok) {
           return response;
@@ -581,15 +585,14 @@ export default definePluginApp((app) => {
           return response;
         }
 
-        const { composerKey, projectId, threadId } = await (bound ?? resolveVoiceTarget(null));
+        const { draft, composerKey, projectId, threadId } = bound ? await bound : UNKNOWN_TARGET;
         const runId = nextRunId++;
-        // Decouple reframe timeout from Cloudroom's per-poll fetch AbortSignal so short poll timeouts never cancel reframing.
+        const isCurrentRun = () => composerKey !== null && getComposerState(composerKey).runId === runId;
+        // Cloudroom aborts a recording's requests when the user deletes the recording.
         const controller = new AbortController();
-        let timedOut = false;
-        const timeoutId = window.setTimeout(() => {
-          timedOut = true;
-          controller.abort();
-        }, VOICE_RPC_TIMEOUT_MS);
+        const cancelled = options.recordingSignal
+          ? AbortSignal.any([controller.signal, options.recordingSignal])
+          : controller.signal;
 
         if (composerKey) {
           setComposerState(composerKey, {
@@ -607,10 +610,10 @@ export default definePluginApp((app) => {
           const result = await callPluginRpc<ReframeRpcResult>(
             "reframe",
             { text: transcript, source: "voice", projectId, threadId },
-            controller.signal,
+            cancelled,
           );
 
-          if (composerKey && getComposerState(composerKey).runId === runId) {
+          if (composerKey && isCurrentRun()) {
             setComposerState(composerKey, IDLE_STATE);
           }
 
@@ -618,7 +621,7 @@ export default definePluginApp((app) => {
             return response;
           }
 
-          emitVoiceRewrite(composerKey, transcript, result.rewritten);
+          emitVoiceRewrite(draft, transcript, result.rewritten);
 
           const nextPayload = {
             ...(payload as Record<string, unknown>),
@@ -633,29 +636,24 @@ export default definePluginApp((app) => {
             headers,
           });
         } catch (err) {
-          const msg = timedOut
-            ? `no rewrite after ${VOICE_RPC_TIMEOUT_MS / 1000} seconds`
-            : err instanceof Error
-              ? err.message
-              : String(err);
-          const wasCancelled = controller.signal.aborted && composerKey !== null && getComposerState(composerKey).runId !== runId;
-          if (!wasCancelled) {
-            console.warn("[voice-prompt] voice reframe failed, falling back to raw transcript:", err);
-            if (composerKey && getComposerState(composerKey).runId === runId) {
-              setComposerState(composerKey, {
-                status: "error",
-                source: "voice",
-                originalDraft: { text: transcript, mentions: [] },
-                error: msg.slice(0, 140),
-                errorAt: Date.now(),
-                runId,
-                abortController: null,
-              });
-            }
+          if (cancelled.aborted) {
+            if (composerKey && isCurrentRun()) setComposerState(composerKey, IDLE_STATE);
+            return response;
+          }
+          console.warn("[voice-prompt] voice reframe failed, falling back to raw transcript:", err);
+          if (composerKey && isCurrentRun()) {
+            const msg = err instanceof Error ? err.message : String(err);
+            setComposerState(composerKey, {
+              status: "error",
+              source: "voice",
+              originalDraft: { text: transcript, mentions: [] },
+              error: msg.slice(0, 140),
+              errorAt: Date.now(),
+              runId,
+              abortController: null,
+            });
           }
           return response;
-        } finally {
-          window.clearTimeout(timeoutId);
         }
       };
 
@@ -671,7 +669,7 @@ export default definePluginApp((app) => {
         const jobId = extractVoiceJobId(url);
         const isJobCreation = isPost && isVoiceJobCreationUrl(url);
         return originalFetch(input, init).then((response) =>
-          reframeVoiceResponse(response, { target, jobId, isJobCreation }),
+          reframeVoiceResponse(response, { target, jobId, isJobCreation, recordingSignal: init?.signal ?? null }),
         );
       };
 

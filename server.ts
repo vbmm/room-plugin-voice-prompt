@@ -33,7 +33,9 @@ export const rpcContract = defineRpcContract({
   },
 });
 
-const MODEL_TIMEOUT_MS = 22_000;
+// A dictation of 9,500 characters takes Opus 20 seconds. Both models together must answer before app.tsx gives up.
+const MODEL_TIMEOUT_MS = 35_000;
+const REWRITE_TIMEOUT_MS = 50_000;
 const configSchema = z.object({
   autoReframeVoice: z.boolean().catch(true),
   minVoiceWords: z.number().min(0).catch(DEFAULT_MIN_VOICE_WORDS),
@@ -258,6 +260,7 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
   // One stateless completion per rewrite. Unlike an agent thread, it gets no tools, history, memory or instructions of
   // the user, all of which describe their other threads and projects.
   async function rewrite(prompt: string, model: string, reasoningEffort: Config["reasoningLevel"]) {
+    const deadline = Date.now() + REWRITE_TIMEOUT_MS;
     let lastError: unknown;
     for (const candidate of new Set([model, BACKUP_MODEL])) {
       try {
@@ -266,7 +269,7 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
           outputSchema: REWRITE_SCHEMA,
           model: candidate,
           reasoningEffort,
-          timeoutMs: MODEL_TIMEOUT_MS,
+          timeoutMs: Math.min(MODEL_TIMEOUT_MS, deadline - Date.now()),
         });
         const rewritten = typeof answer.rewritten_prompt === "string" ? answer.rewritten_prompt.trim() : "";
         if (!rewritten) throw new Error("The model returned an empty rewrite.");
