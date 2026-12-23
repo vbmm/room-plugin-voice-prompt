@@ -83,7 +83,7 @@ export function findModel(name: string, options: readonly ModelOption[]): string
   const typed = words(name).join(" ");
   if (!typed) return null;
   // Whole words, and the whole version: "Haiku 5" is not Haiku 5.5.
-  const pattern = new RegExp(`(?:^| )${typed}(?= [a-z]|$)`);
+  const pattern = new RegExp(`(?:^| )${typed}${/\d$/.test(typed) ? "(?= [a-z]|$)" : "(?= |$)"}`);
   const matches = options.filter((option) => pattern.test(words(`${option.value} ${option.label}`).join(" ")));
   return matches.length === 1 ? matches[0].value : null;
 }

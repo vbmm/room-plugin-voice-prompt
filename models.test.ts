@@ -103,4 +103,7 @@ test("a name typed by hand finds its model, unless it fits none or several", () 
   assert.equal(found("opus 5.5"), null);
   assert.equal(found("grok"), null);
   assert.equal(found("  "), null);
+
+  const gemini = [{ id: "g", displayName: "G", models: models(["gemini-9", "Gemini 9"], ["gemini-helium", "Gemini Helium"]) }];
+  assert.equal(findModel("gemini", rankModels(gemini)), null, "a bare family name fits both");
 });
