@@ -3,7 +3,7 @@
   "sdkVersion": "0.6.63",
   "artifactFormatVersion": 1,
   "pluginId": "voice-prompt",
-  "pluginVersion": "0.6.0",
+  "pluginVersion": "0.7.0",
   "builtWith": {
     "roomVersion": "216.0.0",
     "pluginSdkVersion": "0.6.63"
