@@ -1,5 +1,6 @@
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { defineRpcContract, type RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
 import { z } from "zod";
 import {
@@ -14,6 +15,7 @@ import {
   isIgnoredProjectEntry,
   shouldAutoReframeVoice,
 } from "./lib";
+import { findModel, modelOptions, rankModels, type ServiceModels } from "./models";
 
 export const rpcContract = defineRpcContract({
   reframe: {
@@ -51,13 +53,40 @@ const REWRITE_SCHEMA = {
   additionalProperties: false,
 };
 
+// The last list of models Cloudroom gave, kept across reloads, and the selected model when that list lacks it.
+const MODEL_LIST_KEY = "model-list";
+const modelListSchema = z.object({
+  services: z
+    .array(
+      z.object({
+        id: z.string().min(1),
+        displayName: z.string(),
+        models: z.array(z.object({ model: z.string().min(1), displayName: z.string() })),
+      }),
+    )
+    .min(1),
+  unlisted: z.string().min(1).nullable(),
+});
+type ModelList = z.infer<typeof modelListSchema>;
+const MODEL_LIST_REFRESH_MS = 60 * 60_000;
+const MODEL_LIST_RETRY_MS = 60_000;
+
 interface ProjectCacheEntry {
   expiresAt: number;
   projectName: string | null;
   projectSummary: string | null;
 }
 
-export default function voicePromptPlugin(room: RoomPluginApi) {
+export default async function voicePromptPlugin(room: RoomPluginApi) {
+  // Cloudroom takes a menu's entries only while the plugin loads. Until a list is known, the model is a text field.
+  const modelList = modelListSchema.safeParse(await room.storage.kv.get(MODEL_LIST_KEY)).data ?? null;
+  const menu = modelList && modelOptions(modelList.services, modelList.unlisted);
+  const rewriteModel = {
+    label: "Rewrite model",
+    description: `Light, cheap models come first. If the model fails, ${BACKUP_MODEL} takes over. Models on Antigravity also receive your global rules (~/.gemini/AGENTS.md), so a vague dictation can pick up words from another project.`,
+    default: DEFAULT_MODEL,
+  };
+
   const settings = room.settings.define({
     autoReframeVoice: {
       type: "boolean",
@@ -80,12 +109,14 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
       experimental_multiline: true,
       default: "",
     },
-    rewriteModel: {
-      type: "string",
-      label: "Rewrite model",
-      description: `The model that rewrites, as <service>/<model>. \`room-cli settings ai-services\` lists the services. If it fails, ${BACKUP_MODEL} takes over.`,
-      default: DEFAULT_MODEL,
-    },
+    rewriteModel: menu
+      ? {
+          ...rewriteModel,
+          type: "select",
+          options: menu.map((option) => option.value),
+          experimental_optionLabels: Object.fromEntries(menu.map((option) => [option.value, option.label])),
+        }
+      : { ...rewriteModel, type: "string" },
     reasoningLevel: {
       type: "select",
       label: "Reasoning level",
@@ -93,6 +124,51 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
       options: ["low", "medium", "high"],
       experimental_optionLabels: { low: "Low", medium: "Medium", high: "High" },
       default: DEFAULT_REASONING,
+    },
+  });
+
+  // A service that cannot list its models right now keeps the ones it had.
+  async function listServices(): Promise<ServiceModels[]> {
+    const { aiServices } = await room.sdk.system.config();
+    const services = await Promise.all(
+      aiServices.services
+        .filter((service) => service.kinds.includes("inference"))
+        .map(async ({ id, displayName }) => {
+          const answer = await room.sdk.providers.models({ providerId: id }).catch(() => null);
+          const models = (answer?.models ?? []).map((entry) => ({ model: entry.model, displayName: entry.displayName }));
+          const known = modelList?.services.find((service) => service.id === id)?.models ?? [];
+          return { id, displayName, models: models.length > 0 ? models : known };
+        }),
+    );
+    return services.filter((service) => service.models.length > 0);
+  }
+
+  // Returns whether there is a list. A changed one is stored, and the plugin reloads itself to show it.
+  async function refreshModelList(): Promise<boolean> {
+    const services = await listServices();
+    if (services.length === 0) return false;
+    const listed = rankModels(services);
+    const selected = (await settings.get()).rewriteModel;
+    const found = findModel(selected, listed);
+    if (found !== null && found !== selected) await settings.experimental_set({ rewriteModel: found });
+    const next: ModelList = { services, unlisted: found === null ? selected : null };
+    if (JSON.stringify(next) !== JSON.stringify(modelList)) {
+      await room.storage.kv.set(MODEL_LIST_KEY, next);
+      // Not awaited: the reload waits for this service to stop.
+      void room.sdk.plugins.reload({ pluginId: room.pluginId }).catch((err) => room.log.warn(`reload failed: ${String(err)}`));
+    }
+    return true;
+  }
+
+  room.background.service("model-list", {
+    async start(signal) {
+      while (!signal.aborted) {
+        const listed = await refreshModelList().catch((err) => {
+          room.log.warn(`could not list the models: ${String(err)}`);
+          return false;
+        });
+        await sleep(listed ? MODEL_LIST_REFRESH_MS : MODEL_LIST_RETRY_MS, undefined, { signal, ref: false }).catch(() => {});
+      }
     },
   });
 

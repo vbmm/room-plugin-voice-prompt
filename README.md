@@ -14,7 +14,7 @@ For typed prompts, it adds a sparkle button next to **Send** that rewrites the d
 ## Requirements
 
 - Cloudroom 208 or later.
-- Claude Code, signed in. The plugin rewrites with Claude Opus 5.5 and falls back to Claude Haiku 5.5. To use another service, see [Settings](#settings).
+- Claude Code, signed in. The plugin rewrites with Claude Opus 5.5 and falls back to Claude Haiku 5.5. To use another model or service, see [Settings](#settings).
 
 ## Install
 
@@ -47,12 +47,24 @@ Open them in **Settings > Plugins > Voice Prompt**, or use `room-cli plugin conf
 | `autoReframeVoice` | `true` | Rewrite Voice Mode transcripts automatically. |
 | `minVoiceWords` | `5` | Shorter transcripts are sent raw. `0` rewrites every transcript. |
 | `extraRules` | empty | Extra instructions for the rewriter, one per line. |
-| `rewriteModel` | `claude-code/claude-opus-5-5` | Model that rewrites, as `<service>/<model>`. |
+| `rewriteModel` | `claude-code/claude-opus-5-5` | Model that rewrites. A menu of the models Cloudroom lists. |
 | `reasoningLevel` | `low` | `low`, `medium`, or `high`. Low is fastest. |
 
-`room-cli settings ai-services` lists the services that can answer. If `rewriteModel` fails, the plugin tries `claude-code/claude-haiku-5-5` once with the same prompt.
+### The model menu
 
-Versions up to 0.6.0 rewrote with an agent thread, by default on Gemini through Antigravity. Their `routingMode`, `providerId`, and `model` settings no longer do anything: set `rewriteModel` instead. Antigravity cannot be used here, because it does not offer Cloudroom's stateless completions.
+The menu lists the models of every Cloudroom service that can rewrite, such as Claude Code, Codex, and Antigravity. Light, cheap families come first (Haiku, Helium), then Sonnet and Neon, then Opus and Carbon, then Fable. Within a group, the newest version comes first. Two kinds of entries are left out because a rewrite gains nothing from them: the 1M-context variants and the Antigravity orchestrators.
+
+The plugin asks Cloudroom for the list when it loads and every hour. When the list changes, the plugin reloads itself to update the menu.
+
+- A name you typed in an earlier version, such as `Helium`, moves to its menu entry when it fits exactly one.
+- A saved model that is not listed stays selected and stays in use. The menu marks it "not listed now".
+- A service that cannot list its models keeps the ones it had. With no list at all, the setting stays a text field that takes `<service>/<model>`.
+
+If the model fails, the plugin tries `claude-code/claude-haiku-5-5` once with the same prompt.
+
+Models on Antigravity also receive your global rules (`~/.gemini/AGENTS.md`), because Cloudroom does not turn them off there. The prompt tells the model not to use them, but a vague dictation can still pick up a word from another project. Models on Claude Code do not receive yours.
+
+Versions up to 0.6.0 rewrote with an agent thread. Their `routingMode`, `providerId`, and `model` settings no longer do anything: use `rewriteModel`.
 
 Example, to use the cheaper model all the time:
 
@@ -71,7 +83,7 @@ The plugin skips dot files such as `.env`, lock files, and binary assets.
 
 ### Threads never mix
 
-Every rewrite is one stateless request through Cloudroom's `experimental_aiServices.complete`. No agent thread is started, so the model has no tools, no history of earlier rewrites, and none of your global instructions, memory, or MCP servers. Those describe your other projects, and a vague dictation would be filled in from them.
+Every rewrite is one stateless request through Cloudroom's `experimental_aiServices.complete`. No agent thread is started, so the model has no tools, no history of earlier rewrites, and no MCP servers. On Claude Code it also gets none of your global instructions or memory. Those describe your other projects, and a vague dictation would be filled in from them. For Antigravity, see [The model menu](#the-model-menu).
 
 A voice transcript belongs to the thread its recording was started in, even if you switch threads, retry it later, or reload the page. The plugin reads that thread from Cloudroom's own recording store. When the store does not say, the rewrite gets no thread context. The plugin never guesses from the focused composer, the address bar, or another recording. **Undo to raw** shows up only in the thread the recording belongs to.
 
@@ -82,6 +94,7 @@ The request uses your own account with that service, so it counts against your p
 - `app.tsx` wraps `window.fetch` to catch Cloudroom's voice transcription responses (`/api/v1/system/voice-transcription` and `/__cloud/transcribe`). It calls the plugin's `reframe` RPC and replaces the `text` field before the composer reads it. It also adds the composer button, menus, and banner.
 - `voice-recordings.ts` reads which draft a recording belongs to from Cloudroom's `cloudroom-voice` IndexedDB database.
 - `server.ts` gathers the context and asks the model.
+- `models.ts` orders the model menu.
 - `lib.ts` holds the prompt and the pure logic.
 
 The voice part depends on Cloudroom internals. If an update renames the transcription endpoints, voice rewriting stops and your transcripts pass through unchanged. If it changes the recording store, voice rewrites lose their thread context. The typed-prompt button keeps working.

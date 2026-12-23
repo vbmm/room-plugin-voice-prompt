@@ -88,6 +88,7 @@ async function createHarness({ settings = {}, complete, catalog = {}, kv = new M
     for (const service of services) void service.start(unload.signal);
   };
   const api = {
+    pluginId: "voice-prompt",
     log: { info() {}, warn() {} },
     onDispose() {},
     storage: {
@@ -123,7 +124,9 @@ async function createHarness({ settings = {}, complete, catalog = {}, kv = new M
         fileContent: async () => ({ contentEncoding: "utf8", content: "" }),
       },
       plugins: {
-        reload: async () => {
+        reload: async (args) => {
+          // Without an id, Cloudroom reloads every plugin.
+          assert.deepEqual(args, { pluginId: "voice-prompt" });
           reloads += 1;
           await load();
         },

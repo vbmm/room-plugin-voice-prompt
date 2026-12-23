@@ -1,6 +1,87 @@
 import { DEFAULT_MODEL } from "./lib.ts";
-export interface ServiceModels { id: string; displayName: string; models: { model: string; displayName: string }[] }
-export interface ModelOption { value: string; label: string }
-export const rankModels = (_services: readonly ServiceModels[]): ModelOption[] => [];
-export const modelOptions = (_services: readonly ServiceModels[], _unlisted: string | null): ModelOption[] => [{ value: DEFAULT_MODEL, label: "" }];
-export const findModel = (_name: string, _options: readonly ModelOption[]): string | null => null;
+
+export interface ServiceModels {
+  id: string;
+  displayName: string;
+  models: { model: string; displayName: string }[];
+}
+
+export interface ModelOption {
+  value: string;
+  label: string;
+}
+
+// How heavy each model family is, by its published price per token. Cloudroom's lists carry no price.
+const FAMILY_WEIGHT: Record<string, number> = {
+  haiku: 0, helium: 0, hydrogen: 0, luna: 0, flash: 0, mini: 0, nano: 0, lite: 0,
+  sonnet: 1, neon: 1, sol: 1, terra: 1,
+  opus: 2, carbon: 2,
+  fable: 3, astra: 3,
+};
+const UNKNOWN_WEIGHT = 1;
+
+// A bigger context window and a team of agents are of no use to a rewrite, and both have a plain sibling in the list.
+const HIDDEN = /\[1m\]$|orchestrator/;
+
+const words = (text: string) => text.toLowerCase().match(/[a-z]+|\d+/g) ?? [];
+
+function compareVersions(a: number[], b: number[]): number {
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const difference = (a[i] ?? -1) - (b[i] ?? -1);
+    if (difference !== 0) return difference;
+  }
+  return 0;
+}
+
+function describe(model: string) {
+  const parts = words(model);
+  const family = parts.find((part) => part in FAMILY_WEIGHT);
+  return {
+    family: family ?? model,
+    weight: family === undefined ? UNKNOWN_WEIGHT : FAMILY_WEIGHT[family],
+    version: parts.filter((part) => /^\d/.test(part)).map(Number),
+  };
+}
+
+// The menu's models: light families first, and inside a weight the newest version of each family before older ones.
+export function rankModels(services: readonly ServiceModels[]): ModelOption[] {
+  const entries = services.flatMap((service) => {
+    const described = service.models
+      .filter(({ model }) => !HIDDEN.test(model))
+      .map(({ model, displayName }) => ({
+        value: `${service.id}/${model}`,
+        label: `${displayName} · ${service.displayName}`,
+        ...describe(model),
+      }));
+    return described.map((entry) => ({
+      ...entry,
+      newerVersions: described.filter(
+        (other) => other.family === entry.family && compareVersions(other.version, entry.version) > 0,
+      ).length,
+    }));
+  });
+  return entries
+    .sort((a, b) => a.weight - b.weight || a.newerVersions - b.newerVersions)
+    .map(({ value, label }) => ({ value, label }));
+}
+
+// Cloudroom drops a stored value that a menu does not list, and refuses a menu without its default. So both stay in it.
+export function modelOptions(services: readonly ServiceModels[], unlisted: string | null): ModelOption[] {
+  const options = rankModels(services);
+  for (const value of [unlisted, DEFAULT_MODEL]) {
+    if (value !== null && !options.some((option) => option.value === value)) {
+      options.push({ value, label: `${value} (not listed now)` });
+    }
+  }
+  return options;
+}
+
+// The menu entry a hand-typed name stands for, such as "Helium" or "claude-haiku-5-5".
+export function findModel(name: string, options: readonly ModelOption[]): string | null {
+  const exact = options.find((option) => option.value === name);
+  if (exact) return exact.value;
+  const typed = words(name).join(" ");
+  if (!typed) return null;
+  const matches = options.filter((option) => ` ${words(`${option.value} ${option.label}`).join(" ")} `.includes(` ${typed} `));
+  return matches.length === 1 ? matches[0].value : null;
+}

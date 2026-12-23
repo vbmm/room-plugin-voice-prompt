@@ -13,6 +13,7 @@ var __export = (target, all) => {
 // server.ts
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { defineRpcContract } from "@cloudroom-dev/plugin-sdk";
 
 // node_modules/zod/v4/classic/external.js
@@ -19848,6 +19849,78 @@ ${rawText.trim()}
   ].join("\n");
 }
 
+// models.ts
+var FAMILY_WEIGHT = {
+  haiku: 0,
+  helium: 0,
+  hydrogen: 0,
+  luna: 0,
+  flash: 0,
+  mini: 0,
+  nano: 0,
+  lite: 0,
+  sonnet: 1,
+  neon: 1,
+  sol: 1,
+  terra: 1,
+  opus: 2,
+  carbon: 2,
+  fable: 3,
+  astra: 3
+};
+var UNKNOWN_WEIGHT = 1;
+var HIDDEN = /\[1m\]$|orchestrator/;
+var words = (text) => text.toLowerCase().match(/[a-z]+|\d+/g) ?? [];
+function compareVersions(a, b) {
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const difference = (a[i] ?? -1) - (b[i] ?? -1);
+    if (difference !== 0) return difference;
+  }
+  return 0;
+}
+function describe3(model) {
+  const parts = words(model);
+  const family = parts.find((part) => part in FAMILY_WEIGHT);
+  return {
+    family: family ?? model,
+    weight: family === void 0 ? UNKNOWN_WEIGHT : FAMILY_WEIGHT[family],
+    version: parts.filter((part) => /^\d/.test(part)).map(Number)
+  };
+}
+function rankModels(services) {
+  const entries = services.flatMap((service) => {
+    const described = service.models.filter(({ model }) => !HIDDEN.test(model)).map(({ model, displayName }) => ({
+      value: `${service.id}/${model}`,
+      label: `${displayName} \xB7 ${service.displayName}`,
+      ...describe3(model)
+    }));
+    return described.map((entry) => ({
+      ...entry,
+      newerVersions: described.filter(
+        (other) => other.family === entry.family && compareVersions(other.version, entry.version) > 0
+      ).length
+    }));
+  });
+  return entries.sort((a, b) => a.weight - b.weight || a.newerVersions - b.newerVersions).map(({ value, label }) => ({ value, label }));
+}
+function modelOptions(services, unlisted) {
+  const options = rankModels(services);
+  for (const value of [unlisted, DEFAULT_MODEL]) {
+    if (value !== null && !options.some((option) => option.value === value)) {
+      options.push({ value, label: `${value} (not listed now)` });
+    }
+  }
+  return options;
+}
+function findModel(name, options) {
+  const exact = options.find((option) => option.value === name);
+  if (exact) return exact.value;
+  const typed = words(name).join(" ");
+  if (!typed) return null;
+  const matches = options.filter((option) => ` ${words(`${option.value} ${option.label}`).join(" ")} `.includes(` ${typed} `));
+  return matches.length === 1 ? matches[0].value : null;
+}
+
 // server.ts
 var rpcContract = defineRpcContract({
   reframe: {
@@ -19881,7 +19954,27 @@ var REWRITE_SCHEMA = {
   required: ["rewritten_prompt"],
   additionalProperties: false
 };
-function voicePromptPlugin(room) {
+var MODEL_LIST_KEY = "model-list";
+var modelListSchema = external_exports.object({
+  services: external_exports.array(
+    external_exports.object({
+      id: external_exports.string().min(1),
+      displayName: external_exports.string(),
+      models: external_exports.array(external_exports.object({ model: external_exports.string().min(1), displayName: external_exports.string() }))
+    })
+  ).min(1),
+  unlisted: external_exports.string().min(1).nullable()
+});
+var MODEL_LIST_REFRESH_MS = 60 * 6e4;
+var MODEL_LIST_RETRY_MS = 6e4;
+async function voicePromptPlugin(room) {
+  const modelList = modelListSchema.safeParse(await room.storage.kv.get(MODEL_LIST_KEY)).data ?? null;
+  const menu = modelList && modelOptions(modelList.services, modelList.unlisted);
+  const rewriteModel = {
+    label: "Rewrite model",
+    description: `Light, cheap models come first. If the model fails, ${BACKUP_MODEL} takes over. Models on Antigravity also receive your global rules (~/.gemini/AGENTS.md), so a vague dictation can pick up words from another project.`,
+    default: DEFAULT_MODEL
+  };
   const settings = room.settings.define({
     autoReframeVoice: {
       type: "boolean",
@@ -19902,12 +19995,12 @@ function voicePromptPlugin(room) {
       experimental_multiline: true,
       default: ""
     },
-    rewriteModel: {
-      type: "string",
-      label: "Rewrite model",
-      description: `The model that rewrites, as <service>/<model>. \`room-cli settings ai-services\` lists the services. If it fails, ${BACKUP_MODEL} takes over.`,
-      default: DEFAULT_MODEL
-    },
+    rewriteModel: menu ? {
+      ...rewriteModel,
+      type: "select",
+      options: menu.map((option) => option.value),
+      experimental_optionLabels: Object.fromEntries(menu.map((option) => [option.value, option.label]))
+    } : { ...rewriteModel, type: "string" },
     reasoningLevel: {
       type: "select",
       label: "Reasoning level",
@@ -19915,6 +20008,44 @@ function voicePromptPlugin(room) {
       options: ["low", "medium", "high"],
       experimental_optionLabels: { low: "Low", medium: "Medium", high: "High" },
       default: DEFAULT_REASONING
+    }
+  });
+  async function listServices() {
+    const { aiServices } = await room.sdk.system.config();
+    const services = await Promise.all(
+      aiServices.services.filter((service) => service.kinds.includes("inference")).map(async ({ id, displayName }) => {
+        const answer = await room.sdk.providers.models({ providerId: id }).catch(() => null);
+        const models = (answer?.models ?? []).map((entry) => ({ model: entry.model, displayName: entry.displayName }));
+        const known = modelList?.services.find((service) => service.id === id)?.models ?? [];
+        return { id, displayName, models: models.length > 0 ? models : known };
+      })
+    );
+    return services.filter((service) => service.models.length > 0);
+  }
+  async function refreshModelList() {
+    const services = await listServices();
+    if (services.length === 0) return false;
+    const listed = rankModels(services);
+    const selected = (await settings.get()).rewriteModel;
+    const found = findModel(selected, listed);
+    if (found !== null && found !== selected) await settings.experimental_set({ rewriteModel: found });
+    const next = { services, unlisted: found === null ? selected : null };
+    if (JSON.stringify(next) !== JSON.stringify(modelList)) {
+      await room.storage.kv.set(MODEL_LIST_KEY, next);
+      void room.sdk.plugins.reload({ pluginId: room.pluginId }).catch((err) => room.log.warn(`reload failed: ${String(err)}`));
+    }
+    return true;
+  }
+  room.background.service("model-list", {
+    async start(signal) {
+      while (!signal.aborted) {
+        const listed = await refreshModelList().catch((err) => {
+          room.log.warn(`could not list the models: ${String(err)}`);
+          return false;
+        });
+        await sleep(listed ? MODEL_LIST_REFRESH_MS : MODEL_LIST_RETRY_MS, void 0, { signal, ref: false }).catch(() => {
+        });
+      }
     }
   });
   const projectCache = /* @__PURE__ */ new Map();
