@@ -1,6 +1,6 @@
 {
   "name": "room-plugin-voice-prompt",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "type": "module",
   "description": "Rewrites Cloudroom voice transcripts, and typed prompts on demand, into clear agent prompts, using only the thread you are in.",
   "license": "MIT",
