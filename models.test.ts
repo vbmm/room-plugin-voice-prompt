@@ -96,7 +96,10 @@ test("a name typed by hand finds its model, unless it fits none or several", () 
   assert.equal(found("gemini helium"), "acp-antigravity/gemini-helium");
   assert.equal(found("claude-haiku-5-5"), "claude-code/claude-haiku-5-5");
   assert.equal(found("Haiku 5.5"), "claude-code/claude-haiku-5-5");
+  assert.equal(found("Haiku 4.5"), "claude-code/claude-haiku-4-5-20251001");
   assert.equal(found("haiku"), null);
+  assert.equal(found("Haiku 5"), null, "Haiku 5 is not Haiku 5.5");
+  assert.equal(found("claude-code/claude-haiku-5"), null);
   assert.equal(found("opus 5.5"), null);
   assert.equal(found("grok"), null);
   assert.equal(found("  "), null);

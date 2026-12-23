@@ -54,8 +54,8 @@ const CATALOG = {
 };
 
 // Loads the plugin like Cloudroom does. `settings` are the stored values and `kv` the plugin's storage: both outlive a
-// reload. Like Cloudroom, it refuses to define a setting twice, and reads a stored value a select does not list as the
-// select's default.
+// reload. Like Cloudroom, it refuses to define a setting twice, reads a stored value a select does not list as the
+// select's default, and refuses to store one.
 async function createHarness({ settings = {}, complete, catalog = {}, kv = new Map() } = {}) {
   const modelInputs = [];
   const modelsAsked = [];
@@ -105,7 +105,12 @@ async function createHarness({ settings = {}, complete, catalog = {}, kv = new M
           if (d.type === "select" && !d.options.includes(d.default)) throw new Error("default must be one of its options");
           descriptors[key] = d;
         }
-        return { get: async () => readSettings(), experimental_set: async (values) => void Object.assign(stored, values) };
+        return { get: async () => readSettings(), experimental_set: async (values) => {
+            const d = descriptors.rewriteModel;
+            if (d.type === "select" && !d.options.includes(values.rewriteModel)) throw new Error("must be one of its options");
+            Object.assign(stored, values);
+          },
+        };
       },
     },
     rpc: { register: (_contract, h) => { handlers = h; } },
@@ -128,12 +133,13 @@ async function createHarness({ settings = {}, complete, catalog = {}, kv = new M
           // Without an id, Cloudroom reloads every plugin.
           assert.deepEqual(args, { pluginId: "voice-prompt" });
           reloads += 1;
+          if (reloads > 5) throw new Error("the plugin keeps reloading itself");
           await load();
         },
       },
       providers: {
         models: async ({ providerId }) => {
-          const models = catalog[providerId];
+          const models = await catalog[providerId];
           if (models instanceof Error) throw models;
           return { models: models.map(([model, displayName]) => ({ model, displayName })) };
         },
@@ -421,4 +427,76 @@ test("a stored list the plugin cannot read is ignored, and replaced", async () =
   await settle();
   assert.equal(h.field().type, "select");
   h.close();
+});
+
+test("an emptied model setting means the default, and does not reload the plugin over and over", async () => {
+  const h = await createHarness({ catalog: CATALOG, settings: { rewriteModel: " " } });
+  await settle();
+  assert.equal(h.reloads(), 1);
+  assert.deepEqual(h.field().options, [HAIKU, HELIUM, DEFAULT]);
+  assert.equal(h.selected(), DEFAULT);
+  h.close();
+});
+
+test("a model without a name in Cloudroom's list is left out", async () => {
+  const h = await createHarness({ catalog: { "claude-code": [["", "?"], ...CATALOG["claude-code"]] } });
+  await settle();
+  assert.equal(h.reloads(), 1);
+  assert.deepEqual(h.field().options, [HAIKU, DEFAULT]);
+  h.close();
+});
+
+test("a typed name finds its model even when that model's service answers only later", async () => {
+  const catalog = { ...CATALOG, "acp-antigravity": new Error("not started") };
+  const h = await createHarness({ catalog, settings: { rewriteModel: "Helium" } });
+  await settle();
+  assert.equal(h.selected(), "Helium");
+  catalog["acp-antigravity"] = CATALOG["acp-antigravity"];
+  await h.load();
+  await settle();
+  assert.equal(h.selected(), HELIUM);
+  assert.deepEqual(h.field().options, [HAIKU, HELIUM, DEFAULT]);
+  h.close();
+});
+
+test("a rewrite in progress is never cut by a new list", async () => {
+  let answerList;
+  let answerRewrite;
+  const h = await createHarness({
+    catalog: { "claude-code": new Promise((resolve) => (answerList = resolve)) },
+    complete: () => new Promise((resolve) => (answerRewrite = resolve)),
+  });
+  const rewrite = h.dictate(VAGUE, { threadId: "thr_beta" });
+  await settle();
+  answerList(CATALOG["claude-code"]);
+  await settle();
+  assert.equal(h.reloads(), 0);
+  answerRewrite({ rewritten_prompt: "done" });
+  assert.equal((await rewrite).rewritten, "done");
+  await h.load();
+  await settle();
+  assert.equal(h.field().type, "select");
+  h.close();
+});
+
+test("changes the menu does not show do not reload the plugin", async () => {
+  const catalog = { ...CATALOG };
+  const h = await createHarness({ catalog });
+  await settle();
+  catalog["claude-code"] = [["claude-opus-5-5[1m]", "Opus 5.5 (1M)"], ...CATALOG["claude-code"]];
+  await h.load();
+  await settle();
+  assert.equal(h.reloads(), 1);
+  h.close();
+});
+
+test("a list that arrives after the plugin was unloaded is dropped", async () => {
+  let answerList;
+  const h = await createHarness({ catalog: { "claude-code": new Promise((resolve) => (answerList = resolve)) } });
+  await settle();
+  h.close();
+  answerList(CATALOG["claude-code"]);
+  await settle();
+  assert.equal(h.reloads(), 0);
+  assert.equal(h.kv.size, 0);
 });
