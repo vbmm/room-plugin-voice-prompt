@@ -19917,7 +19917,8 @@ function findModel(name, options) {
   if (exact) return exact.value;
   const typed = words(name).join(" ");
   if (!typed) return null;
-  const matches = options.filter((option) => ` ${words(`${option.value} ${option.label}`).join(" ")} `.includes(` ${typed} `));
+  const pattern = new RegExp(`(?:^| )${typed}(?= [a-z]|$)`);
+  const matches = options.filter((option) => pattern.test(words(`${option.value} ${option.label}`).join(" ")));
   return matches.length === 1 ? matches[0].value : null;
 }
 
@@ -20010,27 +20011,30 @@ async function voicePromptPlugin(room) {
       default: DEFAULT_REASONING
     }
   });
-  async function listServices() {
-    const { aiServices } = await room.sdk.system.config();
+  async function listServices(signal) {
+    const { aiServices } = await room.sdk.system.config({ signal });
     const services = await Promise.all(
       aiServices.services.filter((service) => service.kinds.includes("inference")).map(async ({ id, displayName }) => {
-        const answer = await room.sdk.providers.models({ providerId: id }).catch(() => null);
-        const models = (answer?.models ?? []).map((entry) => ({ model: entry.model, displayName: entry.displayName }));
+        const answer = await room.sdk.providers.models({ providerId: id, signal }).catch(() => null);
+        const models = (answer?.models ?? []).filter((entry) => entry.model !== "").map((entry) => ({ model: entry.model, displayName: entry.displayName }));
         const known = modelList?.services.find((service) => service.id === id)?.models ?? [];
         return { id, displayName, models: models.length > 0 ? models : known };
       })
     );
     return services.filter((service) => service.models.length > 0);
   }
-  async function refreshModelList() {
-    const services = await listServices();
+  let rewritesInProgress = 0;
+  async function refreshModelList(signal) {
+    const services = await listServices(signal);
     if (services.length === 0) return false;
-    const listed = rankModels(services);
-    const selected = (await settings.get()).rewriteModel;
-    const found = findModel(selected, listed);
-    if (found !== null && found !== selected) await settings.experimental_set({ rewriteModel: found });
-    const next = { services, unlisted: found === null ? selected : null };
-    if (JSON.stringify(next) !== JSON.stringify(modelList)) {
+    const stored = (await settings.get()).rewriteModel;
+    const named = stored.trim() || DEFAULT_MODEL;
+    const found = findModel(named, rankModels(services));
+    const selected = found !== null && (menu ?? [{ value: found }]).some(({ value }) => value === found) ? found : named;
+    if (signal.aborted || rewritesInProgress > 0) return false;
+    if (selected !== stored) await settings.experimental_set({ rewriteModel: selected });
+    const next = modelListSchema.parse({ services, unlisted: selected === found ? null : selected });
+    if (JSON.stringify(modelOptions(next.services, next.unlisted)) !== JSON.stringify(menu)) {
       await room.storage.kv.set(MODEL_LIST_KEY, next);
       void room.sdk.plugins.reload({ pluginId: room.pluginId }).catch((err) => room.log.warn(`reload failed: ${String(err)}`));
     }
@@ -20039,7 +20043,7 @@ async function voicePromptPlugin(room) {
   room.background.service("model-list", {
     async start(signal) {
       while (!signal.aborted) {
-        const listed = await refreshModelList().catch((err) => {
+        const listed = await refreshModelList(signal).catch((err) => {
           room.log.warn(`could not list the models: ${String(err)}`);
           return false;
         });
@@ -20212,39 +20216,47 @@ ${manifest.text}`);
     }
     throw lastError;
   }
-  room.rpc.register(rpcContract, {
-    async reframe({ text, source, projectId, threadId }) {
-      const cfg = configSchema.parse(await settings.get());
-      if (source === "voice" && (!cfg.autoReframeVoice || !shouldAutoReframeVoice(text, cfg.minVoiceWords))) {
-        return {
-          rewritten: text.trim(),
-          skipped: true,
-          model: "none",
-          usedThreadContext: false,
-          usedProjectContext: false
-        };
-      }
-      const thread = threadId ? await gatherThreadContext(threadId) : null;
-      const project = await gatherProjectContext(thread ? thread.threadProjectId : projectId ?? null);
-      const result = await rewrite(
-        buildReframePrompt({
-          rawText: text,
-          source,
-          projectName: project.projectName,
-          projectSummary: project.projectSummary,
-          threadTitle: thread?.threadTitle ?? null,
-          threadContext: thread?.threadContext ?? null,
-          extraRules: cfg.extraRules
-        }),
-        cfg.rewriteModel,
-        cfg.reasoningLevel
-      );
+  async function reframe({ text, source, projectId, threadId }) {
+    const cfg = configSchema.parse(await settings.get());
+    if (source === "voice" && (!cfg.autoReframeVoice || !shouldAutoReframeVoice(text, cfg.minVoiceWords))) {
       return {
-        ...result,
-        skipped: false,
-        usedThreadContext: Boolean(thread?.threadContext),
-        usedProjectContext: Boolean(project.projectName)
+        rewritten: text.trim(),
+        skipped: true,
+        model: "none",
+        usedThreadContext: false,
+        usedProjectContext: false
       };
+    }
+    const thread = threadId ? await gatherThreadContext(threadId) : null;
+    const project = await gatherProjectContext(thread ? thread.threadProjectId : projectId ?? null);
+    const result = await rewrite(
+      buildReframePrompt({
+        rawText: text,
+        source,
+        projectName: project.projectName,
+        projectSummary: project.projectSummary,
+        threadTitle: thread?.threadTitle ?? null,
+        threadContext: thread?.threadContext ?? null,
+        extraRules: cfg.extraRules
+      }),
+      cfg.rewriteModel,
+      cfg.reasoningLevel
+    );
+    return {
+      ...result,
+      skipped: false,
+      usedThreadContext: Boolean(thread?.threadContext),
+      usedProjectContext: Boolean(project.projectName)
+    };
+  }
+  room.rpc.register(rpcContract, {
+    async reframe(input2) {
+      rewritesInProgress += 1;
+      try {
+        return await reframe(input2);
+      } finally {
+        rewritesInProgress -= 1;
+      }
     }
   });
   room.log.info("loaded");

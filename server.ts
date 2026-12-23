@@ -67,7 +67,6 @@ const modelListSchema = z.object({
     .min(1),
   unlisted: z.string().min(1).nullable(),
 });
-type ModelList = z.infer<typeof modelListSchema>;
 const MODEL_LIST_REFRESH_MS = 60 * 60_000;
 const MODEL_LIST_RETRY_MS = 60_000;
 
@@ -128,14 +127,16 @@ export default async function voicePromptPlugin(room: RoomPluginApi) {
   });
 
   // A service that cannot list its models right now keeps the ones it had.
-  async function listServices(): Promise<ServiceModels[]> {
-    const { aiServices } = await room.sdk.system.config();
+  async function listServices(signal: AbortSignal): Promise<ServiceModels[]> {
+    const { aiServices } = await room.sdk.system.config({ signal });
     const services = await Promise.all(
       aiServices.services
         .filter((service) => service.kinds.includes("inference"))
         .map(async ({ id, displayName }) => {
-          const answer = await room.sdk.providers.models({ providerId: id }).catch(() => null);
-          const models = (answer?.models ?? []).map((entry) => ({ model: entry.model, displayName: entry.displayName }));
+          const answer = await room.sdk.providers.models({ providerId: id, signal }).catch(() => null);
+          const models = (answer?.models ?? [])
+            .filter((entry) => entry.model !== "")
+            .map((entry) => ({ model: entry.model, displayName: entry.displayName }));
           const known = modelList?.services.find((service) => service.id === id)?.models ?? [];
           return { id, displayName, models: models.length > 0 ? models : known };
         }),
@@ -143,16 +144,22 @@ export default async function voicePromptPlugin(room: RoomPluginApi) {
     return services.filter((service) => service.models.length > 0);
   }
 
-  // Returns whether there is a list. A changed one is stored, and the plugin reloads itself to show it.
-  async function refreshModelList(): Promise<boolean> {
-    const services = await listServices();
+  let rewritesInProgress = 0;
+
+  // Returns whether the menu is up to date. When it is not, the plugin stores the new list and reloads itself.
+  async function refreshModelList(signal: AbortSignal): Promise<boolean> {
+    const services = await listServices(signal);
     if (services.length === 0) return false;
-    const listed = rankModels(services);
-    const selected = (await settings.get()).rewriteModel;
-    const found = findModel(selected, listed);
-    if (found !== null && found !== selected) await settings.experimental_set({ rewriteModel: found });
-    const next: ModelList = { services, unlisted: found === null ? selected : null };
-    if (JSON.stringify(next) !== JSON.stringify(modelList)) {
+    const stored = (await settings.get()).rewriteModel;
+    const named = stored.trim() || DEFAULT_MODEL;
+    const found = findModel(named, rankModels(services));
+    // Cloudroom only stores what the current menu shows, so a model that is new in this list waits for the reload.
+    const selected = found !== null && (menu ?? [{ value: found }]).some(({ value }) => value === found) ? found : named;
+    // A reload cuts the rewrites in progress, so it waits for them.
+    if (signal.aborted || rewritesInProgress > 0) return false;
+    if (selected !== stored) await settings.experimental_set({ rewriteModel: selected });
+    const next = modelListSchema.parse({ services, unlisted: selected === found ? null : selected });
+    if (JSON.stringify(modelOptions(next.services, next.unlisted)) !== JSON.stringify(menu)) {
       await room.storage.kv.set(MODEL_LIST_KEY, next);
       // Not awaited: the reload waits for this service to stop.
       void room.sdk.plugins.reload({ pluginId: room.pluginId }).catch((err) => room.log.warn(`reload failed: ${String(err)}`));
@@ -163,7 +170,7 @@ export default async function voicePromptPlugin(room: RoomPluginApi) {
   room.background.service("model-list", {
     async start(signal) {
       while (!signal.aborted) {
-        const listed = await refreshModelList().catch((err) => {
+        const listed = await refreshModelList(signal).catch((err) => {
           room.log.warn(`could not list the models: ${String(err)}`);
           return false;
         });
@@ -360,44 +367,53 @@ export default async function voicePromptPlugin(room: RoomPluginApi) {
     throw lastError;
   }
 
-  room.rpc.register(rpcContract, {
-    async reframe({ text, source, projectId, threadId }) {
-      const cfg = configSchema.parse(await settings.get());
+  async function reframe({ text, source, projectId, threadId }: z.infer<typeof rpcContract.reframe.input>) {
+    const cfg = configSchema.parse(await settings.get());
 
-      // Enforce voice settings server-side too (avoids frontend cold-load settings races).
-      if (source === "voice" && (!cfg.autoReframeVoice || !shouldAutoReframeVoice(text, cfg.minVoiceWords))) {
-        return {
-          rewritten: text.trim(),
-          skipped: true,
-          model: "none",
-          usedThreadContext: false,
-          usedProjectContext: false,
-        };
-      }
-
-      // A thread's own project is authoritative. The client's project counts only when there is no thread yet.
-      const thread = threadId ? await gatherThreadContext(threadId) : null;
-      const project = await gatherProjectContext(thread ? thread.threadProjectId : (projectId ?? null));
-
-      const result = await rewrite(
-        buildReframePrompt({
-          rawText: text,
-          source,
-          projectName: project.projectName,
-          projectSummary: project.projectSummary,
-          threadTitle: thread?.threadTitle ?? null,
-          threadContext: thread?.threadContext ?? null,
-          extraRules: cfg.extraRules,
-        }),
-        cfg.rewriteModel,
-        cfg.reasoningLevel,
-      );
+    // Enforce voice settings server-side too (avoids frontend cold-load settings races).
+    if (source === "voice" && (!cfg.autoReframeVoice || !shouldAutoReframeVoice(text, cfg.minVoiceWords))) {
       return {
-        ...result,
-        skipped: false,
-        usedThreadContext: Boolean(thread?.threadContext),
-        usedProjectContext: Boolean(project.projectName),
+        rewritten: text.trim(),
+        skipped: true,
+        model: "none",
+        usedThreadContext: false,
+        usedProjectContext: false,
       };
+    }
+
+    // A thread's own project is authoritative. The client's project counts only when there is no thread yet.
+    const thread = threadId ? await gatherThreadContext(threadId) : null;
+    const project = await gatherProjectContext(thread ? thread.threadProjectId : (projectId ?? null));
+
+    const result = await rewrite(
+      buildReframePrompt({
+        rawText: text,
+        source,
+        projectName: project.projectName,
+        projectSummary: project.projectSummary,
+        threadTitle: thread?.threadTitle ?? null,
+        threadContext: thread?.threadContext ?? null,
+        extraRules: cfg.extraRules,
+      }),
+      cfg.rewriteModel,
+      cfg.reasoningLevel,
+    );
+    return {
+      ...result,
+      skipped: false,
+      usedThreadContext: Boolean(thread?.threadContext),
+      usedProjectContext: Boolean(project.projectName),
+    };
+  }
+
+  room.rpc.register(rpcContract, {
+    async reframe(input) {
+      rewritesInProgress += 1;
+      try {
+        return await reframe(input);
+      } finally {
+        rewritesInProgress -= 1;
+      }
     },
   });
 
