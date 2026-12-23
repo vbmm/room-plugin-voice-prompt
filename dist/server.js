@@ -20061,13 +20061,15 @@ ${manifest.text}`);
     const deadline = Date.now() + REWRITE_TIMEOUT_MS;
     let lastError;
     for (const candidate of /* @__PURE__ */ new Set([model, BACKUP_MODEL])) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
       try {
         const answer = await room.experimental_aiServices.complete({
           prompt,
           outputSchema: REWRITE_SCHEMA,
           model: candidate,
           reasoningEffort,
-          timeoutMs: Math.min(MODEL_TIMEOUT_MS, deadline - Date.now())
+          timeoutMs: Math.min(MODEL_TIMEOUT_MS, remainingMs)
         });
         const rewritten = typeof answer.rewritten_prompt === "string" ? answer.rewritten_prompt.trim() : "";
         if (!rewritten) throw new Error("The model returned an empty rewrite.");

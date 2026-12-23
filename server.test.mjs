@@ -224,6 +224,18 @@ test("a long dictation gets 35 seconds, and the backup model only what is left o
   assert.equal(limits.length, 2);
   assert.ok(limits[0] >= 35_000);
   assert.ok(limits[0] + limits[1] < 55_000);
+
+  // Cloudroom can queue a call before its time limit starts, and reads a limit of 0 or less as its default of 30 seconds.
+  limits.length = 0;
+  const queued = createHarness({
+    complete: ({ timeoutMs }) => {
+      limits.push(timeoutMs);
+      t.mock.timers.tick(20_000 + timeoutMs);
+      throw new Error("timed out");
+    },
+  });
+  await assert.rejects(queued.dictate(VAGUE, { threadId: "thr_beta" }), /timed out/);
+  assert.equal(limits.length, 1);
 });
 
 test("short voice replies and slash commands stay raw and never reach a model", async () => {
