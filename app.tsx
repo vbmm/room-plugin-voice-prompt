@@ -9,20 +9,16 @@ import {
 import {
   DEFAULT_MIN_VOICE_WORDS,
   VOICE_FRESHNESS_MS,
-  type ComposerSnapshotLike,
-  type DomComposerCandidate,
-  type VoiceTargetContext,
   applyReframedText,
   draftContainsTranscript,
-  extractCloudTranscribeChunkKey,
   extractVoiceJobId,
-  extractVoiceRecordingKey,
   extractVoiceTranscript,
   isVoiceJobCreationUrl,
   isVoiceTranscriptionUrl,
-  resolveVoiceTargetContext,
+  parseRecordingId,
   shouldAutoReframeVoice,
 } from "./lib";
+import { readVoiceDraft } from "./voice-recordings";
 
 interface VoiceRewriteRecord {
   id: number;
@@ -32,13 +28,19 @@ interface VoiceRewriteRecord {
   at: number;
 }
 
-interface ComposerMeta extends ComposerSnapshotLike {
-  mounts: Set<symbol>;
+interface ComposerContext {
+  projectId: string | null;
+  threadId: string | null;
 }
 
-interface BoundVoiceContext {
-  context: VoiceTargetContext;
-  createdAt: number;
+interface MountedComposer extends ComposerContext {
+  key: string;
+  kind: PluginComposerApi["scope"]["kind"];
+}
+
+// Where a voice transcript will land. All null when Cloudroom does not say which draft the recording belongs to.
+interface VoiceTarget extends ComposerContext {
+  composerKey: string | null;
 }
 
 interface ComposerReframeState {
@@ -48,7 +50,6 @@ interface ComposerReframeState {
   error: string | null;
   errorAt: number;
   runId: number;
-  requestId: string | null;
   abortController: AbortController | null;
 }
 
@@ -59,110 +60,32 @@ const IDLE_STATE: ComposerReframeState = {
   error: null,
   errorAt: 0,
   runId: 0,
-  requestId: null,
   abortController: null,
 };
 
 const VOICE_RPC_TIMEOUT_MS = 55_000;
 const VOICE_ERROR_STICKY_MS = 10_000;
-const VOICE_BINDING_TTL_MS = 15 * 60_000;
-const VOICE_BINDING_MAX_ENTRIES = 64;
 const VOICE_REWRITE_MAX_ENTRIES = 32;
 
-let activeSeq = 0;
-const composerMetaByKey = new Map<string, ComposerMeta>();
+const mountedComposers = new Map<symbol, MountedComposer>();
 let settingsSnapshot: { loaded: boolean; autoReframeVoice: boolean; minVoiceWords: number } = {
   loaded: false,
   autoReframeVoice: true,
   minVoiceWords: DEFAULT_MIN_VOICE_WORDS,
 };
 
-function registerComposerMeta(
-  token: symbol,
-  key: string,
-  projectId: string | null,
-  threadId: string | null,
-): void {
-  const prev = composerMetaByKey.get(key);
-  const mounts = prev?.mounts ?? new Set<symbol>();
-  mounts.add(token);
-  composerMetaByKey.set(key, {
-    key,
-    projectId,
-    threadId,
-    lastActiveSeq: prev?.lastActiveSeq ?? 0,
-    mounts,
-  });
-}
-
-function touchComposerMeta(key: string, projectId: string | null, threadId: string | null): void {
-  const prev = composerMetaByKey.get(key);
-  if (!prev) return;
-  composerMetaByKey.set(key, {
-    key,
-    projectId,
-    threadId,
-    lastActiveSeq: ++activeSeq,
-    mounts: prev.mounts,
-  });
-}
-
-function unregisterComposerMeta(token: symbol, key: string): void {
-  const prev = composerMetaByKey.get(key);
-  if (!prev) return;
-  prev.mounts.delete(token);
-  if (prev.mounts.size === 0) {
-    composerMetaByKey.delete(key);
-  }
-}
-
-function fallbackThreadIdFromLocation(): string | null {
-  try {
-    const match = window.location.pathname.match(/\/threads\/(thr_[a-zA-Z0-9_-]+)/);
-    return match ? match[1] : null;
-  } catch {
-    return null;
-  }
-}
-
-function readDomComposerCandidates(): DomComposerCandidate[] {
-  if (typeof document === "undefined" || typeof document.querySelectorAll !== "function") {
-    return [];
-  }
-  const activeEl = document.activeElement ?? null;
-  const candidates: DomComposerCandidate[] = [];
-  for (const el of Array.from(document.querySelectorAll("[data-promptbox]"))) {
-    const rawKey = el.getAttribute("data-composer-key");
-    const composerKey = rawKey && rawKey.trim() ? rawKey.trim() : null;
-    const rawThread = el.getAttribute("data-composer-thread");
-    const domThreadId = rawThread && rawThread.trim() ? rawThread.trim() : null;
-    const voiceActive = el.hasAttribute("data-promptbox-voice-active");
-    const transcribing =
-      voiceActive &&
-      el.querySelector('[aria-label="Cancel transcription"], [aria-label="Transcribing voice input"]') !== null;
-    const hasFocus = activeEl !== null && el.contains(activeEl);
-    const pane = el.closest("[data-split-pane-id]");
-    const inFocusedPane = pane !== null && pane.getAttribute("data-focused") === "true";
-
-    candidates.push({
-      composerKey,
-      domThreadId,
-      voiceActive,
-      transcribing,
-      hasFocus,
-      inFocusedPane,
-    });
-  }
-  return candidates;
-}
-
-function resolveFocusedVoiceContext(activeJobComposerKeys?: ReadonlySet<string>): VoiceTargetContext {
-  return resolveVoiceTargetContext({
-    domCandidates: readDomComposerCandidates(),
-    mountedByKey: composerMetaByKey,
-    activeJobComposerKeys,
-    urlThreadId: fallbackThreadIdFromLocation(),
-  });
+async function resolveVoiceTarget(recordingId: number | null): Promise<VoiceTarget> {
+  const draft = await readVoiceDraft(recordingId);
+  if (!draft) return { composerKey: null, projectId: null, threadId: null };
+  const composers = [...mountedComposers.values()].filter((composer) =>
+    draft.kind === "thread"
+      ? composer.kind === "thread" && composer.threadId === draft.threadId
+      : composer.kind === "new-thread",
+  );
+  const composerKey = composers[0]?.key ?? null;
+  if (draft.kind === "thread") return { composerKey, projectId: null, threadId: draft.threadId };
+  const projectIds = new Set(composers.map((composer) => composer.projectId));
+  return { composerKey, projectId: projectIds.size === 1 ? composers[0].projectId : null, threadId: null };
 }
 
 let nextVoiceId = 1;
@@ -239,52 +162,8 @@ function requestMethod(input: RequestInfo | URL, init?: RequestInit): string {
   return raw.toUpperCase();
 }
 
-function extractFormClientId(init?: RequestInit): string | null {
-  if (typeof FormData !== "undefined" && init?.body instanceof FormData) {
-    const raw = init.body.get("clientId");
-    return typeof raw === "string" ? raw : null;
-  }
-  return null;
-}
-
-function extractCloudTranscribeFinalizeKey(init?: RequestInit): string | null {
-  if (typeof init?.body !== "string") return null;
-  try {
-    const parsed = JSON.parse(init.body) as unknown;
-    if (!parsed || typeof parsed !== "object") return null;
-    const rec = parsed as Record<string, unknown>;
-    if (rec.action !== "transcribe" || typeof rec.key !== "string") return null;
-    const key = rec.key.trim();
-    return key || null;
-  } catch {
-    return null;
-  }
-}
-
-function setBoundedBinding(map: Map<string, BoundVoiceContext>, key: string, context: VoiceTargetContext): void {
-  const now = Date.now();
-  map.set(key, { context, createdAt: now });
-  if (map.size > VOICE_BINDING_MAX_ENTRIES) {
-    for (const [k, entry] of map) {
-      if (now - entry.createdAt > VOICE_BINDING_TTL_MS || map.size > VOICE_BINDING_MAX_ENTRIES) {
-        map.delete(k);
-      }
-    }
-  }
-}
-
-function getBoundedBinding(map: Map<string, BoundVoiceContext>, key: string, consume: boolean): VoiceTargetContext | null {
-  const entry = map.get(key);
-  if (!entry) return null;
-  const expired = Date.now() - entry.createdAt > VOICE_BINDING_TTL_MS;
-  if (consume || expired) {
-    map.delete(key);
-  }
-  return expired ? null : entry.context;
-}
-
-function makeRequestId(): string {
-  return `vp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+function requestRecordingId(init?: RequestInit): number | null {
+  return init?.body instanceof FormData ? parseRecordingId(init.body.get("clientId")) : null;
 }
 
 // Set from the content script's context, so the RPC path follows the id Cloudroom installed the plugin under.
@@ -333,26 +212,22 @@ async function callPluginRpc<T>(method: string, input: unknown, signal?: AbortSi
 interface ReframeRpcResult {
   rewritten: string;
   skipped: boolean;
-  providerId: string;
-  model: string;
-  warmHit: boolean;
 }
 
-// The thread and project this composer writes to. A thread composer leaves the project to the
-// server, which reads it from the thread; a new-thread composer has no thread yet, even when a
-// thread is open in another pane.
-function resolveComposerContext(composer: PluginComposerApi): { projectId: string | null; threadId: string | null } {
-  const scope = composer.scope as PluginComposerApi["scope"] | undefined;
-  switch (scope?.kind) {
+// The thread and project this composer writes to. A thread composer leaves the project to the server, which reads it
+// from the thread. A composer of an unknown kind gets no context: the open thread may not be the one it writes to.
+function resolveComposerContext(composer: PluginComposerApi): ComposerContext {
+  const { scope } = composer;
+  switch (scope.kind) {
     case "thread":
     case "queued-message":
       return { projectId: null, threadId: scope.threadId };
     case "side-chat":
-      return { projectId: scope.projectId, threadId: scope.childThreadId ?? scope.parentThreadId };
+      return { projectId: null, threadId: scope.childThreadId ?? scope.parentThreadId };
     case "new-thread":
       return { projectId: scope.projectId ?? composer.selection?.projectId ?? null, threadId: null };
     default:
-      return { projectId: composer.selection?.projectId ?? null, threadId: fallbackThreadIdFromLocation() };
+      return { projectId: null, threadId: null };
   }
 }
 
@@ -371,7 +246,6 @@ async function executeComposerReframe(params: {
   if (getComposerState(composer.key).status === "reframing") return;
 
   const runId = nextRunId++;
-  const requestId = makeRequestId();
   const abortController = new AbortController();
   const snapshot = { text: composer.draft.text, mentions: composer.draft.mentions };
 
@@ -382,7 +256,6 @@ async function executeComposerReframe(params: {
     error: null,
     errorAt: 0,
     runId,
-    requestId,
     abortController,
   });
 
@@ -392,7 +265,7 @@ async function executeComposerReframe(params: {
   try {
     const result = await callPluginRpc<ReframeRpcResult>(
       "reframe",
-      { text: rawText, source, projectId, threadId, requestId },
+      { text: rawText, source, projectId, threadId },
       abortController.signal,
     );
 
@@ -414,7 +287,6 @@ async function executeComposerReframe(params: {
         error: null,
         errorAt: 0,
         runId,
-        requestId: null,
         abortController: null,
       });
       try {
@@ -433,7 +305,6 @@ async function executeComposerReframe(params: {
         error: null,
         errorAt: 0,
         runId,
-        requestId: null,
         abortController: null,
       });
       composer.focus();
@@ -450,7 +321,6 @@ async function executeComposerReframe(params: {
       error: msg.slice(0, 140),
       errorAt: Date.now(),
       runId,
-      requestId: null,
       abortController: null,
     });
   }
@@ -459,9 +329,6 @@ async function executeComposerReframe(params: {
 function cancelReframe(composer: PluginComposerApi): void {
   const state = getComposerState(composer.key);
   state.abortController?.abort();
-  if (state.requestId) {
-    void callPluginRpc("cancel", { requestId: state.requestId }).catch(() => undefined);
-  }
   composer.setTextEffect(null);
   composer.setInputLock(false);
   setComposerState(composer.key, IDLE_STATE);
@@ -508,38 +375,11 @@ function PromptSparkleIcon({ className }: { className?: string }) {
   );
 }
 
-function useRegisterComposerMeta(composerKey: string, projectId: string | null, threadId: string | null): void {
-  const tokenRef = useRef<symbol | null>(null);
-  if (tokenRef.current === null) {
-    tokenRef.current = Symbol("composer-slot");
-  }
-  useEffect(() => {
-    const token = tokenRef.current!;
-    registerComposerMeta(token, composerKey, projectId, threadId);
-    return () => unregisterComposerMeta(token, composerKey);
-  }, [composerKey, projectId, threadId]);
-}
-
 function ReframeActionButton() {
   const composer = useComposer();
   const state = useComposerReframeState(composer.key);
-  const btnRef = useRef<HTMLButtonElement | null>(null);
 
   const { projectId, threadId } = resolveComposerContext(composer);
-  useRegisterComposerMeta(composer.key, projectId, threadId);
-
-  useEffect(() => {
-    const el = btnRef.current;
-    const container = el?.closest("[data-promptbox], form, [data-app-composer]") ?? el?.parentElement;
-    if (!container) return;
-    const onActive = () => touchComposerMeta(composer.key, projectId, threadId);
-    container.addEventListener("focusin", onActive, true);
-    container.addEventListener("pointerdown", onActive, true);
-    return () => {
-      container.removeEventListener("focusin", onActive, true);
-      container.removeEventListener("pointerdown", onActive, true);
-    };
-  }, [composer.key, projectId, threadId]);
 
   const isBusy = state.status === "reframing";
   const disabled = !composer.text.trim() || composer.isSubmitting || isBusy;
@@ -547,7 +387,6 @@ function ReframeActionButton() {
   const handleClick = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.preventDefault();
     if (disabled) return;
-    touchComposerMeta(composer.key, projectId, threadId);
     void executeComposerReframe({
       composer,
       source: "text",
@@ -559,14 +398,13 @@ function ReframeActionButton() {
 
   return (
     <button
-      ref={btnRef}
       type="button"
       className="vp-action-btn"
       data-busy={isBusy ? "true" : "false"}
       disabled={disabled}
       onClick={handleClick}
       aria-label="Reframe + Sharpen and send"
-      title="Reframe + Sharpen & Send via helper agent (Shift+Click: preview without sending)"
+      title="Reframe + Sharpen & Send (Shift+Click: preview without sending)"
     >
       <PromptSparkleIcon className="vp-action-icon" />
     </button>
@@ -585,7 +423,12 @@ function VoicePromptBanner() {
   const handledVoiceId = useRef<number>(0);
 
   const { projectId, threadId } = resolveComposerContext(composer);
-  useRegisterComposerMeta(composer.key, projectId, threadId);
+  const { kind } = composer.scope;
+  useEffect(() => {
+    const mount = Symbol(composer.key);
+    mountedComposers.set(mount, { key: composer.key, kind, projectId, threadId });
+    return () => void mountedComposers.delete(mount);
+  }, [composer.key, kind, projectId, threadId]);
 
   useEffect(() => {
     if (isLoading) return;
@@ -599,17 +442,8 @@ function VoicePromptBanner() {
     };
   }, [isLoading, values?.autoReframeVoice, values?.minVoiceWords]);
 
-  useEffect(() => {
-    return composer.onSubmitted(() => {
-      const cur = getComposerState(composer.key);
-      // Keep a fresh voice error banner briefly visible even if Voice Mode auto-sent the raw transcript.
-      if (cur.status === "error" && cur.source === "voice" && Date.now() - cur.errorAt < VOICE_ERROR_STICKY_MS) {
-        return;
-      }
-      setComposerState(composer.key, IDLE_STATE);
-    });
-  }, [composer]);
-
+  // The composer empties when the prompt is sent or cleared. A fresh voice error stays visible for a while, because
+  // Voice Mode may have sent the raw transcript on its own.
   useEffect(() => {
     if (composer.isEmpty && state.status !== "reframing") {
       if (state.status === "error" && state.source === "voice" && Date.now() - state.errorAt < VOICE_ERROR_STICKY_MS) {
@@ -645,7 +479,6 @@ function VoicePromptBanner() {
       error: null,
       errorAt: 0,
       runId: nextRunId++,
-      requestId: null,
       abortController: null,
     });
   }, [voiceRewrite, composer.key, composer.text]);
@@ -658,8 +491,8 @@ function VoicePromptBanner() {
         <span className="vp-dot vp-dot-pulse" aria-hidden="true" />
         <span className="vp-label">
           {state.source === "voice"
-            ? "Voice → Reframing & sharpening with helper agent…"
-            : "Reframing & sharpening with helper agent…"}
+            ? "Voice → Reframing & sharpening…"
+            : "Reframing & sharpening…"}
         </span>
         <button type="button" className="vp-btn" onClick={() => cancelReframe(composer)}>
           Cancel
@@ -672,7 +505,7 @@ function VoicePromptBanner() {
     return (
       <div className="vp-banner" data-tone="error">
         <span className="vp-dot" aria-hidden="true" />
-        <span className="vp-label">Reframe failed ({state.error ?? "helper error"}) — raw prompt kept</span>
+        <span className="vp-label">Reframe failed ({state.error ?? "unknown error"}) — raw prompt kept</span>
         <button type="button" className="vp-btn" onClick={() => setComposerState(composer.key, IDLE_STATE)}>
           Dismiss
         </button>
@@ -699,30 +532,11 @@ export default definePluginApp((app) => {
     mount({ signal, pluginId: id }) {
       pluginId = id;
       const originalFetch = window.fetch;
-      const voiceContextByJobId = new Map<string, BoundVoiceContext>();
-      const voiceContextByChunkKey = new Map<string, BoundVoiceContext>();
-      const voiceContextByRecordingKey = new Map<string, BoundVoiceContext>();
-
-      const activeJobComposerKeys = (): Set<string> => {
-        const keys = new Set<string>();
-        const now = Date.now();
-        for (const [k, entry] of voiceContextByJobId) {
-          if (now - entry.createdAt > VOICE_BINDING_TTL_MS) {
-            voiceContextByJobId.delete(k);
-          } else if (entry.context.composerKey) {
-            keys.add(entry.context.composerKey);
-          }
-        }
-        return keys;
-      };
+      const voiceTargetByJobId = new Map<string, Promise<VoiceTarget>>();
 
       const reframeVoiceResponse = async (
         response: Response,
-        options: {
-          capturedContext: VoiceTargetContext | null;
-          jobId: string | null;
-          isJobCreation: boolean;
-        },
+        options: { target: Promise<VoiceTarget> | null; jobId: string | null; isJobCreation: boolean },
       ): Promise<Response> => {
         if (!response.ok) {
           return response;
@@ -742,19 +556,17 @@ export default definePluginApp((app) => {
         if (payload && typeof payload === "object") {
           const rec = payload as Record<string, unknown>;
           if (options.isJobCreation && typeof rec.id === "string" && rec.id.trim() && rec.status !== "completed") {
-            if (options.capturedContext) {
-              setBoundedBinding(voiceContextByJobId, rec.id.trim(), options.capturedContext);
-            }
+            if (options.target) voiceTargetByJobId.set(rec.id.trim(), options.target);
             return response;
           }
           if (options.jobId && rec.status === "failed") {
-            voiceContextByJobId.delete(options.jobId);
+            voiceTargetByJobId.delete(options.jobId);
             return response;
           }
         }
 
         if (settingsSnapshot.loaded && !settingsSnapshot.autoReframeVoice) {
-          if (options.jobId) voiceContextByJobId.delete(options.jobId);
+          if (options.jobId) voiceTargetByJobId.delete(options.jobId);
           return response;
         }
 
@@ -763,15 +575,13 @@ export default definePluginApp((app) => {
           return response;
         }
 
-        const boundContext = options.jobId ? getBoundedBinding(voiceContextByJobId, options.jobId, true) : null;
-        const { composerKey, projectId, threadId } =
-          boundContext ?? options.capturedContext ?? resolveFocusedVoiceContext();
-
+        const bound = options.jobId ? voiceTargetByJobId.get(options.jobId) : options.target;
+        if (options.jobId) voiceTargetByJobId.delete(options.jobId);
         if (settingsSnapshot.loaded && !shouldAutoReframeVoice(transcript, settingsSnapshot.minVoiceWords)) {
           return response;
         }
 
-        const requestId = makeRequestId();
+        const { composerKey, projectId, threadId } = await (bound ?? resolveVoiceTarget(null));
         const runId = nextRunId++;
         // Decouple reframe timeout from Cloudroom's per-poll fetch AbortSignal so short poll timeouts never cancel reframing.
         const controller = new AbortController();
@@ -779,7 +589,6 @@ export default definePluginApp((app) => {
         const timeoutId = window.setTimeout(() => {
           timedOut = true;
           controller.abort();
-          void callPluginRpc("cancel", { requestId }).catch(() => undefined);
         }, VOICE_RPC_TIMEOUT_MS);
 
         if (composerKey) {
@@ -790,7 +599,6 @@ export default definePluginApp((app) => {
             error: null,
             errorAt: 0,
             runId,
-            requestId,
             abortController: controller,
           });
         }
@@ -798,7 +606,7 @@ export default definePluginApp((app) => {
         try {
           const result = await callPluginRpc<ReframeRpcResult>(
             "reframe",
-            { text: transcript, source: "voice", projectId, threadId, requestId },
+            { text: transcript, source: "voice", projectId, threadId },
             controller.signal,
           );
 
@@ -841,7 +649,6 @@ export default definePluginApp((app) => {
                 error: msg.slice(0, 140),
                 errorAt: Date.now(),
                 runId,
-                requestId: null,
                 abortController: null,
               });
             }
@@ -856,56 +663,22 @@ export default definePluginApp((app) => {
       // even when another script wrapped fetch on top of it and restore() cannot unhook it.
       const wrappedFetch: typeof window.fetch = (input, init) => {
         const url = requestUrl(input);
-        if (signal.aborted) return originalFetch(input, init);
+        if (signal.aborted || !isVoiceTranscriptionUrl(url)) return originalFetch(input, init);
 
-        const chunkKey = extractCloudTranscribeChunkKey(url);
-        if (chunkKey) {
-          if (!voiceContextByChunkKey.has(chunkKey)) {
-            setBoundedBinding(voiceContextByChunkKey, chunkKey, resolveFocusedVoiceContext(activeJobComposerKeys()));
-          }
-          return originalFetch(input, init);
-        }
-
-        if (!isVoiceTranscriptionUrl(url)) return originalFetch(input, init);
-
-        const method = requestMethod(input, init);
+        const isPost = requestMethod(input, init) === "POST";
+        // Looked up while the audio is still in Cloudroom's store: it goes once the text is delivered.
+        const target = isPost ? resolveVoiceTarget(requestRecordingId(init)) : null;
         const jobId = extractVoiceJobId(url);
-        const isJobCreation = method === "POST" && isVoiceJobCreationUrl(url);
-
-        let capturedContext: VoiceTargetContext | null = null;
-        if (method === "POST") {
-          const recordingKey = extractVoiceRecordingKey(extractFormClientId(init));
-          const finalizeChunkKey = extractCloudTranscribeFinalizeKey(init);
-          if (finalizeChunkKey) {
-            capturedContext = getBoundedBinding(voiceContextByChunkKey, finalizeChunkKey, true);
-          } else if (recordingKey) {
-            capturedContext = getBoundedBinding(voiceContextByRecordingKey, recordingKey, false);
-          }
-          if (!capturedContext) {
-            capturedContext = resolveFocusedVoiceContext(activeJobComposerKeys());
-          }
-          if (recordingKey) {
-            setBoundedBinding(voiceContextByRecordingKey, recordingKey, capturedContext);
-          }
-        }
-
-        return originalFetch(input, init).then(
-          (response) => reframeVoiceResponse(response, { capturedContext, jobId, isJobCreation }),
-          (err) => {
-            if (jobId && (init?.signal?.aborted || (err instanceof Error && err.name === "AbortError"))) {
-              voiceContextByJobId.delete(jobId);
-            }
-            throw err;
-          },
+        const isJobCreation = isPost && isVoiceJobCreationUrl(url);
+        return originalFetch(input, init).then((response) =>
+          reframeVoiceResponse(response, { target, jobId, isJobCreation }),
         );
       };
 
       window.fetch = wrappedFetch;
 
       const restore = () => {
-        voiceContextByJobId.clear();
-        voiceContextByChunkKey.clear();
-        voiceContextByRecordingKey.clear();
+        voiceTargetByJobId.clear();
         if (window.fetch === wrappedFetch) {
           window.fetch = originalFetch;
         }
@@ -924,7 +697,7 @@ export default definePluginApp((app) => {
       {
         id: "reframe-and-send",
         label: "Reframe + Sharpen & Send",
-        description: "Rewrites prompt in a separate helper agent before sending",
+        description: "Rewrites the prompt before sending",
         disabled: (c) => !c.text.trim() || c.isSubmitting || getComposerState(c.key).status === "reframing",
         run: ({ composer }) => {
           const { projectId, threadId } = resolveComposerContext(composer);

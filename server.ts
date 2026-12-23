@@ -1,31 +1,18 @@
 import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { defineRpcContract, type RoomPluginApi } from "@cloudroom-dev/plugin-sdk";
-
-type ReasoningLevel = NonNullable<Parameters<RoomPluginApi["sdk"]["threads"]["spawn"]>[0]["reasoningLevel"]>;
 import { z } from "zod";
 import {
+  BACKUP_MODEL,
   DEFAULT_MIN_VOICE_WORDS,
   DEFAULT_MODEL,
-  DEFAULT_PROVIDER,
   DEFAULT_REASONING,
   PROJECT_CACHE_TTL_MS,
-  USAGE_CACHE_TTL_MS,
-  WARM_IDLE_TTL_MS,
-  WARM_MAX_TURNS,
-  type HelperCandidate,
-  type HelperIsolationScope,
-  type ProviderUsageEntryLike,
   buildReframePrompt,
-  canReuseWarmHelper,
-  extractRewrittenPrompt,
   filterProjectFiles,
   formatThreadContext,
   isIgnoredProjectEntry,
-  isTransientHelperError,
-  resolveEffectiveProjectId,
   shouldAutoReframeVoice,
-  selectHelperCandidates,
 } from "./lib";
 
 export const rpcContract = defineRpcContract({
@@ -35,64 +22,32 @@ export const rpcContract = defineRpcContract({
       source: z.enum(["voice", "text"]),
       projectId: z.string().nullable().optional(),
       threadId: z.string().nullable().optional(),
-      requestId: z.string().max(100).optional(),
     }),
     output: z.object({
       rewritten: z.string().min(1),
       skipped: z.boolean(),
-      providerId: z.string(),
       model: z.string(),
-      warmHit: z.boolean(),
       usedThreadContext: z.boolean(),
       usedProjectContext: z.boolean(),
     }),
   },
-  cancel: {
-    input: z.object({
-      requestId: z.string().min(1).max(100),
-    }),
-    output: z.object({
-      cancelled: z.boolean(),
-    }),
-  },
 });
 
-const REFRAME_TIMEOUT_MS = 45_000;
-const LOOKUP_TIMEOUT_MS = 3_000;
-const TURN_START_TIMEOUT_MS = 15_000;
-const TRANSIENT_RETRY_DELAY_MS = 1_500;
-
-function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) return Promise.reject(new Error("Reframe cancelled."));
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new Error("Reframe cancelled."));
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-interface WarmThreadState {
-  threadId: string;
-  providerId: string;
-  model: string;
-  reasoningLevel: string;
-  targetThreadId: string;
-  targetProjectId: string | null;
-  turnsUsed: number;
-  lastUsedAt: number;
-}
-
-interface ActiveRequest {
-  threadId: string | null;
-  aborted: boolean;
-  controller: AbortController;
-}
+const MODEL_TIMEOUT_MS = 22_000;
+const configSchema = z.object({
+  autoReframeVoice: z.boolean().catch(true),
+  minVoiceWords: z.number().min(0).catch(DEFAULT_MIN_VOICE_WORDS),
+  extraRules: z.string().catch(""),
+  rewriteModel: z.string().trim().min(1).catch(DEFAULT_MODEL),
+  reasoningLevel: z.enum(["low", "medium", "high"]).catch(DEFAULT_REASONING),
+});
+type Config = z.infer<typeof configSchema>;
+const REWRITE_SCHEMA = {
+  type: "object",
+  properties: { rewritten_prompt: { type: "string" } },
+  required: ["rewritten_prompt"],
+  additionalProperties: false,
+};
 
 interface ProjectCacheEntry {
   expiresAt: number;
@@ -106,7 +61,7 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
       type: "boolean",
       label: "Auto-reframe Voice Mode transcripts",
       description:
-        "Automatically reframe & sharpen transcripts from Cloudroom Voice Mode using a separate hidden helper agent with thread + project context.",
+        "Automatically reframe & sharpen transcripts from Cloudroom Voice Mode, using the messages of the thread you dictate in.",
       default: true,
     },
     minVoiceWords: {
@@ -123,157 +78,39 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
       experimental_multiline: true,
       default: "",
     },
-    routingMode: {
-      type: "select",
-      label: "Helper routing mode",
-      description:
-        "Auto tries Gemini 4 Neon (Antigravity), then Claude Haiku 5.5 (Claude Code), among the providers you are signed in to; it puts Haiku first once Gemini is at 80% of a usage limit and skips providers at 100%. Fixed uses the provider and model below, with the other one as backup.",
-      options: ["auto", "fixed"],
-      experimental_optionLabels: { auto: "Auto", fixed: "Fixed" },
-      default: "auto",
-    },
-    providerId: {
+    rewriteModel: {
       type: "string",
-      label: "Fixed helper provider",
-      description: "Provider id used in fixed mode, as listed by `room-cli provider list` (for example acp-antigravity or claude-code).",
-      default: DEFAULT_PROVIDER,
-    },
-    model: {
-      type: "string",
-      label: "Fixed helper model",
-      description: "Model id used in fixed mode (for example gemini-4-neon or claude-haiku-5-5).",
+      label: "Rewrite model",
+      description: `The model that rewrites, as <service>/<model>. \`room-cli settings ai-services\` lists the services. If it fails, ${BACKUP_MODEL} takes over.`,
       default: DEFAULT_MODEL,
     },
     reasoningLevel: {
       type: "select",
-      label: "Helper reasoning level",
-      description: "Reasoning level for the helper agent. Low is fastest.",
+      label: "Reasoning level",
+      description: "Reasoning level of the rewrite model. Low is fastest.",
       options: ["low", "medium", "high"],
       experimental_optionLabels: { low: "Low", medium: "Medium", high: "High" },
       default: DEFAULT_REASONING,
     },
   });
 
-  let warmThread: WarmThreadState | null = null;
-  let helperQueue: Promise<unknown> = Promise.resolve();
-  let cachedPersonalProjectId: string | null = null;
-  let warmIdleTimer: ReturnType<typeof setTimeout> | null = null;
-  let disposed = false;
   const projectCache = new Map<string, ProjectCacheEntry>();
-  const activeRequests = new Map<string, ActiveRequest>();
 
-  async function deleteThreadQuietly(threadId: string, stopFirst = false): Promise<void> {
-    if (stopFirst) {
-      await room.sdk.threads.stop({ threadId }).catch(() => undefined);
-    }
-    await room.sdk.threads.delete({ threadId, childThreadsConfirmed: true }).catch((err) => {
-      room.log.warn(`failed to delete hidden reframe thread ${threadId}: ${String(err)}`);
-    });
-  }
-
-  async function dropWarmThread(stopFirst = false): Promise<void> {
-    const current = warmThread;
-    warmThread = null;
-    if (current) {
-      await deleteThreadQuietly(current.threadId, stopFirst);
-    }
-  }
-
-  // Deletes the reusable helper thread once it has sat idle for WARM_IDLE_TTL_MS, so no hidden thread lingers.
-  function scheduleWarmIdleDrop(): void {
-    if (warmIdleTimer) clearTimeout(warmIdleTimer);
-    if (disposed) return;
-    warmIdleTimer = setTimeout(() => {
-      warmIdleTimer = null;
-      void runSerialized(async () => {
-        if (warmThread && Date.now() - warmThread.lastUsedAt >= WARM_IDLE_TTL_MS) {
-          await dropWarmThread(false);
-        }
-      });
-    }, WARM_IDLE_TTL_MS);
-    warmIdleTimer.unref?.();
-  }
-
-  room.onDispose(async () => {
-    disposed = true;
-    if (warmIdleTimer) clearTimeout(warmIdleTimer);
-    for (const req of activeRequests.values()) {
-      req.aborted = true;
-      req.controller.abort();
-      if (req.threadId && req.threadId !== warmThread?.threadId) {
-        await deleteThreadQuietly(req.threadId, true);
-      }
-    }
-    activeRequests.clear();
-    await dropWarmThread(true);
-  });
-
-  async function resolvePersonalProjectId(): Promise<string> {
-    if (cachedPersonalProjectId) return cachedPersonalProjectId;
-    const projects = await room.sdk.projects.list({ includePersonal: true });
-    // The helper runs in the Personal project so it never touches a worktree of a real project.
-    const personal = projects.find((p) => p.kind === "personal");
-    if (!personal) throw new Error("Voice Prompt needs Cloudroom's Personal project to run its helper agent.");
-    cachedPersonalProjectId = personal.id;
-    return personal.id;
-  }
-
-  // Serves the last value at once and refreshes it in the background once it is older than
-  // USAGE_CACHE_TTL_MS. Only the very first lookup waits, and for LOOKUP_TIMEOUT_MS at most:
-  // these lookups took 1 to 16 seconds on a real host, which would delay every rewrite.
-  function cachedLookup<T>(name: string, load: () => Promise<T>): () => Promise<T | null> {
-    let value: T | null = null;
-    let fetchedAt = 0;
-    let inFlight: Promise<void> | null = null;
-    const refresh = () => {
-      inFlight ??= load()
-        .then((next) => {
-          value = next;
-          fetchedAt = Date.now();
-        })
-        .catch((err) => room.log.warn(`${name} lookup failed: ${String(err)}`))
-        .finally(() => {
-          inFlight = null;
-        });
-      return inFlight;
-    };
-    return async () => {
-      if (Date.now() - fetchedAt < USAGE_CACHE_TTL_MS) return value;
-      const pending = refresh();
-      if (fetchedAt > 0) return value;
-      await Promise.race([pending, new Promise((resolve) => setTimeout(resolve, LOOKUP_TIMEOUT_MS))]);
-      return value;
-    };
-  }
-
-  // Providers whose sign-in state is "ready". Null when the lookup has not answered yet.
-  const getReadyProviders = cachedLookup("providerStates", async (): Promise<ReadonlySet<string>> => {
-    const res = await room.sdk.system.providerStates();
-    return new Set(res.providers.filter((p) => p.status === "ready").map((p) => p.providerId));
-  });
-
-  const getUsageLimits = cachedLookup("usageLimits", async () => {
-    const raw = await room.sdk.system.usageLimits();
-    return raw && typeof raw === "object" ? (raw as unknown as Record<string, ProviderUsageEntryLike>) : null;
-  });
-
-  async function gatherThreadContext(threadId: string | null): Promise<{
-    found: boolean;
+  async function gatherThreadContext(threadId: string): Promise<{
     threadTitle: string | null;
     threadContext: string | null;
     threadProjectId: string | null;
   }> {
-    if (!threadId) {
-      return { found: false, threadTitle: null, threadContext: null, threadProjectId: null };
-    }
-    const [threadRes, outlineRes] = await Promise.all([
+    const [thread, timeline] = await Promise.all([
       room.sdk.threads.get({ threadId }).catch(() => null),
-      room.sdk.threads.conversationOutline({ threadId }).catch(() => null),
+      room.sdk.threads.timeline({ threadId, segmentLimit: "6" }).catch(() => null),
     ]);
-    const threadTitle = threadRes?.title ?? null;
-    const threadProjectId = threadRes?.projectId ?? null;
-    const threadContext = outlineRes ? formatThreadContext(outlineRes.items, 6, 1_600) : null;
-    return { found: threadRes != null, threadTitle, threadContext, threadProjectId };
+    const messages = (timeline?.rows ?? []).filter((row) => row.kind === "conversation");
+    return {
+      threadTitle: thread?.title ?? null,
+      threadContext: formatThreadContext(messages),
+      threadProjectId: thread?.projectId ?? null,
+    };
   }
 
   async function readSnippetFile(projectId: string, path: string, maxChars: number): Promise<string | null> {
@@ -350,16 +187,11 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
     }
   }
 
-  async function gatherProjectContext(
-    projectId: string | null,
-    personalProjectId: string,
-  ): Promise<{
+  async function gatherProjectContext(projectId: string | null): Promise<{
     projectName: string | null;
     projectSummary: string | null;
   }> {
-    if (!projectId || projectId === personalProjectId) {
-      return { projectName: null, projectSummary: null };
-    }
+    if (!projectId) return { projectName: null, projectSummary: null };
     const now = Date.now();
     const cached = projectCache.get(projectId);
     if (cached && cached.expiresAt > now) {
@@ -423,293 +255,68 @@ export default function voicePromptPlugin(room: RoomPluginApi) {
     return { projectName, projectSummary };
   }
 
-  async function runSerialized<T>(fn: () => Promise<T>): Promise<T> {
-    const prev = helperQueue;
-    let release!: () => void;
-    helperQueue = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    await prev.catch(() => undefined);
-    try {
-      return await fn();
-    } finally {
-      release();
-    }
-  }
-
-  async function runWithCandidate(params: {
-    personalProjectId: string;
-    candidate: HelperCandidate;
-    scope: HelperIsolationScope;
-    prompt: string;
-    activeReq: ActiveRequest;
-  }): Promise<{ rewritten: string; warmHit: boolean }> {
-    const { personalProjectId, candidate, scope, prompt, activeReq } = params;
-    const now = Date.now();
-
-    const canReuseWarm = canReuseWarmHelper(warmThread, candidate, scope, now);
-
-    if (warmThread && !canReuseWarm) {
-      await dropWarmThread(false);
-    }
-
-    if (activeReq.aborted) {
-      throw new Error("Reframe cancelled.");
-    }
-
-    const spawnHelper = async (): Promise<string> => {
-      if (disposed) throw new Error("Voice Prompt is unloading.");
-      if (activeReq.aborted) throw new Error("Reframe cancelled.");
-      const spawned = await room.sdk.threads.spawn({
-        projectId: personalProjectId,
-        environment: { type: "project-default" },
-        providerId: candidate.providerId,
-        model: candidate.model,
-        reasoningLevel: candidate.reasoningLevel as ReasoningLevel,
-        prompt,
-        title: "Prompt reframe (helper)",
-        visibility: "hidden",
-      });
-      activeReq.threadId = spawned.id;
-      if (scope.targetThreadId !== null) {
-        warmThread = {
-          threadId: spawned.id,
-          providerId: candidate.providerId,
-          model: candidate.model,
-          reasoningLevel: candidate.reasoningLevel,
-          targetThreadId: scope.targetThreadId,
-          targetProjectId: scope.targetProjectId,
-          turnsUsed: 0,
-          lastUsedAt: Date.now(),
-        };
-      }
-      return spawned.id;
-    };
-
-    let threadId: string;
-    let warmHit = false;
-
-    if (canReuseWarm && warmThread) {
-      threadId = warmThread.threadId;
-      activeReq.threadId = threadId;
-      warmHit = true;
+  // One stateless completion per rewrite. Unlike an agent thread, it gets no tools, history, memory or instructions of
+  // the user, all of which describe their other threads and projects.
+  async function rewrite(prompt: string, model: string, reasoningEffort: Config["reasoningLevel"]) {
+    let lastError: unknown;
+    for (const candidate of new Set([model, BACKUP_MODEL])) {
       try {
-        const [last] = await room.sdk.threads.events.list({ threadId, order: "desc", limit: "1" });
-        const sent = await room.sdk.threads.send({
-          threadId,
-          mode: "start",
-          input: [{ type: "text", text: prompt, mentions: [] }],
+        const answer = await room.experimental_aiServices.complete({
+          prompt,
+          outputSchema: REWRITE_SCHEMA,
+          model: candidate,
+          reasoningEffort,
+          timeoutMs: MODEL_TIMEOUT_MS,
         });
-        if (sent.delivery !== "sent") throw new Error("the helper queued the message instead of starting a turn");
-        // The helper is still idle, with the previous rewrite as its output, until this turn starts.
-        // Waiting for the turn to start keeps the idle wait below from returning the previous rewrite.
-        const started = await room.sdk.threads.events.wait({
-          threadId,
-          afterSeq: last ? String(last.seq) : undefined,
-          type: "turn/started",
-          waitMs: String(TURN_START_TIMEOUT_MS),
-          signal: activeReq.controller.signal,
-        });
-        if (!started) throw new Error("the helper did not start a turn");
+        const rewritten = typeof answer.rewritten_prompt === "string" ? answer.rewritten_prompt.trim() : "";
+        if (!rewritten) throw new Error("The model returned an empty rewrite.");
+        return { rewritten, model: candidate };
       } catch (err) {
-        if (activeReq.aborted) {
-          await dropWarmThread(true);
-          throw new Error("Reframe cancelled.");
-        }
-        // Warm thread disappeared, died, or did not start a turn; drop it and cold-spawn once.
-        room.log.warn(`warm helper ${threadId} unusable, spawning a new one: ${String(err)}`);
-        await dropWarmThread(true);
-        warmHit = false;
-        threadId = await spawnHelper();
+        lastError = err;
+        room.log.warn(`rewrite with ${candidate} failed: ${String(err)}`);
       }
-    } else {
-      threadId = await spawnHelper();
     }
-
-    try {
-      await room.sdk.threads.wait({
-        threadId,
-        status: "idle",
-        timeoutMs: REFRAME_TIMEOUT_MS,
-        signal: activeReq.controller.signal,
-      });
-
-      if (activeReq.aborted) {
-        throw new Error("Reframe cancelled.");
-      }
-
-      const out = await room.sdk.threads.output({ threadId });
-      const rewritten = extractRewrittenPrompt(out.output);
-      if (!rewritten) {
-        throw new Error("Helper agent returned an empty rewrite.");
-      }
-
-      if (warmThread && warmThread.threadId === threadId) {
-        warmThread.turnsUsed += 1;
-        warmThread.lastUsedAt = Date.now();
-        if (warmThread.turnsUsed >= WARM_MAX_TURNS) {
-          await dropWarmThread(false);
-        } else {
-          scheduleWarmIdleDrop();
-        }
-      } else {
-        await deleteThreadQuietly(threadId, false);
-      }
-      return { rewritten, warmHit };
-    } catch (err) {
-      // Any error, timeout, or cancel tears down the warm thread cleanly so state never corrupts.
-      if (warmThread?.threadId === threadId) {
-        await dropWarmThread(true);
-      } else {
-        await deleteThreadQuietly(threadId, true);
-      }
-      throw err;
-    }
+    throw lastError;
   }
 
   room.rpc.register(rpcContract, {
-    async cancel({ requestId }) {
-      const req = activeRequests.get(requestId);
-      if (!req) return { cancelled: false };
-      req.aborted = true;
-      req.controller.abort();
-      if (req.threadId) {
-        await room.sdk.threads.stop({ threadId: req.threadId }).catch(() => undefined);
-      }
-      return { cancelled: true };
-    },
-
-    async reframe({ text, source, projectId, threadId, requestId }) {
-      const cfg = await settings.get();
-      const autoReframeVoice = cfg.autoReframeVoice !== false;
-      const minVoiceWords =
-        typeof cfg.minVoiceWords === "number" && Number.isFinite(cfg.minVoiceWords) && cfg.minVoiceWords >= 0
-          ? Math.floor(cfg.minVoiceWords)
-          : DEFAULT_MIN_VOICE_WORDS;
+    async reframe({ text, source, projectId, threadId }) {
+      const cfg = configSchema.parse(await settings.get());
 
       // Enforce voice settings server-side too (avoids frontend cold-load settings races).
-      if (source === "voice" && (!autoReframeVoice || !shouldAutoReframeVoice(text, minVoiceWords))) {
+      if (source === "voice" && (!cfg.autoReframeVoice || !shouldAutoReframeVoice(text, cfg.minVoiceWords))) {
         return {
           rewritten: text.trim(),
           skipped: true,
-          providerId: "none",
           model: "none",
-          warmHit: false,
           usedThreadContext: false,
           usedProjectContext: false,
         };
       }
 
-      const routingMode = cfg.routingMode === "fixed" ? "fixed" : "auto";
-      const providerId =
-        typeof cfg.providerId === "string" && cfg.providerId.trim() ? cfg.providerId.trim() : DEFAULT_PROVIDER;
-      const model = typeof cfg.model === "string" && cfg.model.trim() ? cfg.model.trim() : DEFAULT_MODEL;
-      const reasoningLevel =
-        typeof cfg.reasoningLevel === "string" && cfg.reasoningLevel.trim()
-          ? cfg.reasoningLevel.trim()
-          : DEFAULT_REASONING;
-      const extraRules = typeof cfg.extraRules === "string" ? cfg.extraRules : "";
+      // A thread's own project is authoritative. The client's project counts only when there is no thread yet.
+      const thread = threadId ? await gatherThreadContext(threadId) : null;
+      const project = await gatherProjectContext(thread ? thread.threadProjectId : (projectId ?? null));
 
-      const reqKey = requestId ?? `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const activeReq: ActiveRequest = {
-        threadId: null,
-        aborted: false,
-        controller: new AbortController(),
-      };
-      activeRequests.set(reqKey, activeReq);
-
-      const targetThreadId = typeof threadId === "string" && threadId.trim() ? threadId.trim() : null;
-      const requestedProjectId = typeof projectId === "string" && projectId.trim() ? projectId.trim() : null;
-
-      try {
-        const [personalProjectId, threadInfo, usageMap, availableProviders] = await Promise.all([
-          resolvePersonalProjectId(),
-          gatherThreadContext(targetThreadId),
-          getUsageLimits(),
-          getReadyProviders(),
-        ]);
-
-        const effectiveProjectId = resolveEffectiveProjectId({
-          targetThreadId,
-          requestedProjectId,
-          threadFound: threadInfo.found,
-          threadProjectId: threadInfo.threadProjectId,
-          personalProjectId,
-        });
-        const projectInfo = await gatherProjectContext(effectiveProjectId, personalProjectId);
-        const scope: HelperIsolationScope = {
-          targetThreadId,
-          targetProjectId: effectiveProjectId,
-        };
-
-        const prompt = buildReframePrompt({
+      const result = await rewrite(
+        buildReframePrompt({
           rawText: text,
           source,
-          projectName: projectInfo.projectName,
-          projectSummary: projectInfo.projectSummary,
-          threadTitle: threadInfo.threadTitle,
-          threadContext: threadInfo.threadContext,
-          extraRules,
-        });
-
-        const candidates = selectHelperCandidates(usageMap, {
-          routingMode,
-          providerId,
-          model,
-          reasoningLevel,
-          availableProviders,
-        });
-        if (candidates.length === 0) {
-          throw new Error(
-            "No helper agent is ready: Voice Prompt needs Antigravity or Claude Code signed in and under its usage limit. To use another provider, set the routing mode to fixed.",
-          );
-        }
-
-        const usedThreadContext = Boolean(threadInfo.threadContext);
-        const usedProjectContext = Boolean(projectInfo.projectSummary || projectInfo.projectName);
-
-        return await runSerialized(async () => {
-          let lastErr: unknown = null;
-          for (const candidate of candidates) {
-            for (let attempt = 0; attempt < 2; attempt++) {
-              if (activeReq.aborted) throw new Error("Reframe cancelled.");
-              try {
-                const { rewritten, warmHit } = await runWithCandidate({
-                  personalProjectId,
-                  candidate,
-                  scope,
-                  prompt,
-                  activeReq,
-                });
-                return {
-                  rewritten,
-                  skipped: false,
-                  providerId: candidate.providerId,
-                  model: candidate.model,
-                  warmHit,
-                  usedThreadContext,
-                  usedProjectContext,
-                };
-              } catch (err) {
-                lastErr = err;
-                if (activeReq.aborted) throw err;
-                const retryable = attempt === 0 && isTransientHelperError(err);
-                room.log.warn(
-                  `helper ${candidate.providerId}/${candidate.model} failed (attempt ${attempt + 1}${retryable ? ", retrying" : ""}): ${String(err)}`,
-                );
-                if (retryable) {
-                  await sleepWithAbort(TRANSIENT_RETRY_DELAY_MS, activeReq.controller.signal);
-                  continue;
-                }
-                break;
-              }
-            }
-          }
-          throw lastErr instanceof Error ? lastErr : new Error(String(lastErr ?? "All helper candidates failed."));
-        });
-      } finally {
-        activeRequests.delete(reqKey);
-      }
+          projectName: project.projectName,
+          projectSummary: project.projectSummary,
+          threadTitle: thread?.threadTitle ?? null,
+          threadContext: thread?.threadContext ?? null,
+          extraRules: cfg.extraRules,
+        }),
+        cfg.rewriteModel,
+        cfg.reasoningLevel,
+      );
+      return {
+        ...result,
+        skipped: false,
+        usedThreadContext: Boolean(thread?.threadContext),
+        usedProjectContext: Boolean(project.projectName),
+      };
     },
   });
 

@@ -9,8 +9,10 @@ Speak your request, and Voice Prompt turns the transcript into a prompt the codi
 
 ## How it works
 
-A hidden helper agent receives your words, the current thread's last few messages, and a short summary of the project: up to 20 file names and excerpts of `AGENTS.md` or `README.md` and `package.json`. Dot files such as `.env` are skipped. The helper is told not to use tools or run the task, and is isolated per target thread (reused for up to 8 rewrites in the same thread, and deleted on thread switch, new-thread prompts, or 10 idle minutes).
+A model receives your words, the latest messages of the thread you are in, and a short summary of its project: up to 20 file names and excerpts of `AGENTS.md` or `README.md` and `package.json`. Dot files such as `.env` are skipped.
+
+Threads never mix. Every rewrite is a separate request with no tools, no history, and none of your global instructions. A recording keeps the thread it was started in, even if you switch threads or retry it later.
 
 ## Requirements
 
-The helper uses Gemini 4 Neon through Antigravity, or Claude Haiku 5.5 through Claude Code, and tries only the providers you are signed in to that are under their usage limit. It puts Haiku first when Gemini nears its usage limit. To use another provider, set the routing mode to **Fixed** and name the provider and model in the plugin settings. Helper usage counts against your own provider plan.
+Claude Code, signed in. Rewrites use Claude Opus 5.5, with Claude Haiku 5.5 as the backup, and count against your own plan. You can name another model in the plugin settings.

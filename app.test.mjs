@@ -31,7 +31,7 @@ const baseFetch = async (input, init) => {
   return new Response("plain", { headers: { "content-type": "text/plain" } });
 };
 
-// `null` means Cloudroom has not created the database.
+// `null` means Cloudroom has not created the database, "stuck" that it never answers.
 let recordings = new Map();
 let storeCreated = false;
 const settle = (request, result) => queueMicrotask(() => { request.result = result; request.onsuccess?.(); });
@@ -39,6 +39,7 @@ globalThis.indexedDB = {
   open(name) {
     assert.equal(name, "cloudroom-voice");
     const request = {};
+    if (recordings === "stuck") return request;
     if (recordings === null) {
       let aborted = false;
       request.transaction = { abort: () => { aborted = true; } };
@@ -119,10 +120,11 @@ mod.default.setup({
 let controller = new AbortController();
 let dispose = await registration.mount({ signal: controller.signal, pluginId: "voice-prompt", generation: 1 });
 
+// Has only what the running Cloudroom provides: the SDK types also list onSubmitted, which it does not have.
 function mountComposer(key, scope, text = "") {
   currentComposer = {
     key, scope, text, draft: { text, mentions: [] }, isEmpty: !text, isSubmitting: false,
-    onSubmitted: () => () => {}, setInputLock() {}, setTextEffect() {}, replace() {}, focus() {},
+    setInputLock() {}, setTextEffect() {}, replace() {}, focus() {},
   };
   customization.banners[0].component();
   while (effects.length > 0) {
@@ -218,6 +220,7 @@ test("when the recording's thread is not known, no thread is guessed", async () 
     "a draft that is not a thread": () => record(1001, { kind: "automation-edit", automationId: "auto_1" }),
     "a draft Cloudroom changed the shape of": () => record(1001, { kind: "thread", id: "thr_A" }),
     "no recording database": () => { recordings = null; },
+    "a recording database that never answers": () => { recordings = "stuck"; },
   };
   for (const [name, arrange] of Object.entries(cases)) {
     recordings = new Map();

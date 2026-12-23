@@ -1,14 +1,9 @@
 export const VOICE_FRESHNESS_MS = 15_000;
-export const DEFAULT_PROVIDER = "acp-antigravity";
-export const DEFAULT_MODEL = "gemini-4-neon";
-export const DEFAULT_REASONING = "low";
-export const FALLBACK_PROVIDER = "claude-code";
-export const FALLBACK_MODEL = "claude-haiku-5-5";
+export const DEFAULT_MODEL = "claude-code/claude-opus-5-5";
+export const BACKUP_MODEL = "claude-code/claude-haiku-5-5";
+export const DEFAULT_REASONING = "low" as const;
 export const DEFAULT_MIN_VOICE_WORDS = 5;
-export const WARM_MAX_TURNS = 8;
-export const WARM_IDLE_TTL_MS = 10 * 60_000;
 export const PROJECT_CACHE_TTL_MS = 60_000;
-export const USAGE_CACHE_TTL_MS = 30_000;
 
 export interface MentionSpan {
   from: number;
@@ -22,63 +17,13 @@ export interface DraftLike<M extends MentionSpan = MentionSpan> {
   mentions: readonly M[];
 }
 
-export interface ConversationTurn {
+export interface ThreadMessage {
   role: "user" | "assistant";
-  preview: string;
+  text: string;
 }
 
-export interface UsageWindowLike {
-  label?: string | null;
-  usedPercent?: number | null;
-}
-
-export interface ProviderUsageEntryLike {
-  status?: string | null;
-  windows?: readonly UsageWindowLike[] | null;
-}
-
-export interface HelperCandidate {
-  providerId: string;
-  model: string;
-  reasoningLevel: string;
-}
-
-export interface HelperIsolationScope {
-  readonly targetThreadId: string | null;
-  readonly targetProjectId: string | null;
-}
-
-export interface WarmHelperLike {
-  readonly providerId: string;
-  readonly model: string;
-  readonly reasoningLevel: string;
-  readonly targetThreadId: string;
-  readonly targetProjectId: string | null;
-  readonly turnsUsed: number;
-  readonly lastUsedAt: number;
-}
-
-export interface VoiceTargetContext {
-  readonly composerKey: string | null;
-  readonly projectId: string | null;
-  readonly threadId: string | null;
-}
-
-export interface ComposerSnapshotLike {
-  readonly key: string;
-  readonly projectId: string | null;
-  readonly threadId: string | null;
-  readonly lastActiveSeq: number;
-}
-
-export interface DomComposerCandidate {
-  readonly composerKey: string | null;
-  readonly domThreadId: string | null;
-  readonly voiceActive: boolean;
-  readonly transcribing: boolean;
-  readonly hasFocus: boolean;
-  readonly inFocusedPane: boolean;
-}
+// The draft a voice recording belongs to.
+export type VoiceDraft = { kind: "thread"; threadId: string } | { kind: "new-thread" };
 
 export function isVoiceTranscriptionUrl(url: string): boolean {
   if (/[?&]part=/i.test(url)) return false;
@@ -102,159 +47,21 @@ export function extractVoiceJobId(url: string): string | null {
   }
 }
 
-export function extractCloudTranscribeChunkKey(url: string): string | null {
-  if (!/\/__cloud\/transcribe\?/.test(url) || !/[?&]part=/i.test(url)) return null;
-  const query = url.slice(url.indexOf("?") + 1).split("#")[0] ?? "";
-  const params = new URLSearchParams(query);
-  const key = params.get("key")?.trim();
-  return key ? key : null;
+// Cloudroom sends "<recordingId>" with a recording, and "<recordingId>-<time>" when it transcribes one again.
+export function parseRecordingId(clientId: unknown): number | null {
+  const match = typeof clientId === "string" ? clientId.match(/^(\d+)(?:-\d+)?$/) : null;
+  return match ? Number(match[1]) : null;
 }
 
-export function extractVoiceRecordingKey(clientId: string | null | undefined): string | null {
-  if (typeof clientId !== "string") return null;
-  const trimmed = clientId.trim();
-  if (!trimmed) return null;
-  const dash = trimmed.indexOf("-");
-  const base = dash > 0 ? trimmed.slice(0, dash) : trimmed;
-  return base || null;
-}
-
-export function resolveEffectiveProjectId(params: {
-  targetThreadId: string | null;
-  requestedProjectId: string | null;
-  threadFound: boolean;
-  threadProjectId: string | null;
-  personalProjectId: string;
-}): string | null {
-  const raw = params.targetThreadId
-    ? (params.threadFound ? params.threadProjectId : null)
-    : params.requestedProjectId;
-  if (!raw || raw === params.personalProjectId) return null;
-  return raw;
-}
-
-export function canReuseWarmHelper(
-  warm: WarmHelperLike | null,
-  candidate: HelperCandidate,
-  scope: HelperIsolationScope,
-  now: number,
-): boolean {
-  if (!warm) return false;
-  if (!scope.targetThreadId) return false;
-  if (warm.targetThreadId !== scope.targetThreadId) return false;
-  if (warm.targetProjectId !== scope.targetProjectId) return false;
-  if (warm.providerId !== candidate.providerId) return false;
-  if (warm.model !== candidate.model) return false;
-  if (warm.reasoningLevel !== candidate.reasoningLevel) return false;
-  if (warm.turnsUsed >= WARM_MAX_TURNS) return false;
-  if (now - warm.lastUsedAt >= WARM_IDLE_TTL_MS) return false;
-  return true;
-}
-
-function candidateContextFromDom(
-  candidate: DomComposerCandidate,
-  mountedByKey: ReadonlyMap<string, ComposerSnapshotLike>,
-): VoiceTargetContext {
-  if (candidate.composerKey) {
-    const meta = mountedByKey.get(candidate.composerKey);
-    if (meta) {
-      return {
-        composerKey: meta.key,
-        projectId: meta.projectId,
-        threadId: meta.threadId,
-      };
-    }
+export function parseVoiceDraft(recordingMeta: unknown): VoiceDraft | null {
+  if (typeof recordingMeta !== "object" || recordingMeta === null || !("draftScope" in recordingMeta)) return null;
+  const scope = recordingMeta.draftScope;
+  if (typeof scope !== "object" || scope === null || !("kind" in scope)) return null;
+  if (scope.kind === "new-thread") return { kind: "new-thread" };
+  if (scope.kind === "thread" && "threadId" in scope && typeof scope.threadId === "string" && scope.threadId) {
+    return { kind: "thread", threadId: scope.threadId };
   }
-  if (candidate.domThreadId) {
-    return {
-      composerKey: candidate.composerKey,
-      projectId: null,
-      threadId: candidate.domThreadId,
-    };
-  }
-  return {
-    composerKey: candidate.composerKey,
-    projectId: null,
-    threadId: null,
-  };
-}
-
-function pickBestDomCandidate(
-  candidates: readonly [DomComposerCandidate, ...DomComposerCandidate[]],
-  mountedByKey: ReadonlyMap<string, ComposerSnapshotLike>,
-  activeJobComposerKeys?: ReadonlySet<string>,
-): DomComposerCandidate {
-  let best = candidates[0];
-  if (candidates.length === 1) return best;
-  let bestScore = -1;
-  let bestSeq = -1;
-  for (const c of candidates) {
-    const alreadyBound = Boolean(c.composerKey && activeJobComposerKeys?.has(c.composerKey));
-    const score =
-      (c.transcribing ? 8 : 0) +
-      (!alreadyBound ? 4 : 0) +
-      (c.inFocusedPane ? 2 : 0) +
-      (c.hasFocus ? 1 : 0);
-    const seq = c.composerKey ? (mountedByKey.get(c.composerKey)?.lastActiveSeq ?? 0) : 0;
-    if (score > bestScore || (score === bestScore && seq > bestSeq)) {
-      best = c;
-      bestScore = score;
-      bestSeq = seq;
-    }
-  }
-  return best;
-}
-
-export function resolveVoiceTargetContext(params: {
-  domCandidates: readonly DomComposerCandidate[];
-  mountedByKey: ReadonlyMap<string, ComposerSnapshotLike>;
-  activeJobComposerKeys?: ReadonlySet<string>;
-  urlThreadId: string | null;
-}): VoiceTargetContext {
-  const { domCandidates, mountedByKey, activeJobComposerKeys, urlThreadId } = params;
-
-  const voiceActive = domCandidates.filter((c) => c.voiceActive);
-  if (voiceActive.length > 0) {
-    const chosen = pickBestDomCandidate(
-      [voiceActive[0], ...voiceActive.slice(1)],
-      mountedByKey,
-      activeJobComposerKeys,
-    );
-    return candidateContextFromDom(chosen, mountedByKey);
-  }
-
-  // When PromptBox forms are mounted in the DOM but none is voice-active (for example an unbound
-  // background retry or post-reload recovery), never guess from the currently focused thread.
-  if (domCandidates.length > 0) {
-    return { composerKey: null, projectId: null, threadId: null };
-  }
-
-  let bestMounted: ComposerSnapshotLike | null = null;
-  for (const meta of mountedByKey.values()) {
-    if (meta.lastActiveSeq > 0 && (!bestMounted || meta.lastActiveSeq > bestMounted.lastActiveSeq)) {
-      bestMounted = meta;
-    }
-  }
-  if (!bestMounted && urlThreadId) {
-    for (const meta of mountedByKey.values()) {
-      if (meta.threadId === urlThreadId) {
-        bestMounted = meta;
-        break;
-      }
-    }
-  }
-  if (!bestMounted && mountedByKey.size === 1) {
-    bestMounted = mountedByKey.values().next().value ?? null;
-  }
-  if (bestMounted) {
-    return {
-      composerKey: bestMounted.key,
-      projectId: bestMounted.projectId,
-      threadId: bestMounted.threadId,
-    };
-  }
-
-  return { composerKey: null, projectId: null, threadId: urlThreadId };
+  return null;
 }
 
 export function extractVoiceTranscript(payload: unknown): string | null {
@@ -337,13 +144,6 @@ export function isIgnoredProjectEntry(name: string): boolean {
   return IGNORED_ASSET_RE.test(name) || IGNORED_NAME_RE.test(name);
 }
 
-export function isTransientHelperError(err: unknown): boolean {
-  const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err ?? "");
-  return /ThreadWaitUnreachableError|status error|Host is not connected|host_unavailable|ECONNRESET|ECONNREFUSED|socket hang up|fetch failed/i.test(
-    msg,
-  );
-}
-
 export function filterProjectFiles(files: readonly (string | { path?: string })[], maxCount = 20): string[] {
   const out: string[] = [];
   for (const entry of files) {
@@ -358,161 +158,72 @@ export function filterProjectFiles(files: readonly (string | { path?: string })[
   return out;
 }
 
-export function maxApplicableUsagePercent(
-  providerId: string,
-  entry: ProviderUsageEntryLike | null | undefined,
-): number | null {
-  if (!entry) return null;
-  if (entry.status && entry.status !== "ok") return 100;
-  const windows = entry.windows;
-  if (!Array.isArray(windows) || windows.length === 0) return null;
-
-  let maxPct: number | null = null;
-  for (const w of windows) {
-    if (typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent)) continue;
-    // Antigravity's "Weekly · 3P" window applies only to Opus 5.5, not Gemini.
-    if (providerId === "acp-antigravity" && typeof w.label === "string" && /\b3p\b/i.test(w.label)) {
-      continue;
-    }
-    maxPct = maxPct === null ? w.usedPercent : Math.max(maxPct, w.usedPercent);
-  }
-  return maxPct;
+function clip(text: string, maxChars: number): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxChars) return clean;
+  const half = Math.floor(maxChars / 2);
+  return `${clean.slice(0, half).trimEnd()} […] ${clean.slice(-half).trimStart()}`;
 }
 
-// Orders the helper agents to try. `availableProviders` is the set of signed-in providers
-// (null when unknown); providers outside it are never tried, except a fixed provider the user named.
-export function selectHelperCandidates(
-  usageByProvider: Readonly<Record<string, ProviderUsageEntryLike | undefined>> | null,
-  options: {
-    routingMode: "auto" | "fixed";
-    providerId: string;
-    model: string;
-    reasoningLevel: string;
-    availableProviders?: ReadonlySet<string> | null;
-  },
-): HelperCandidate[] {
-  const available = options.availableProviders ?? null;
-  const isAvailable = (c: HelperCandidate) => available === null || available.has(c.providerId);
-  const gemini: HelperCandidate = {
-    providerId: DEFAULT_PROVIDER,
-    model: DEFAULT_MODEL,
-    reasoningLevel: options.reasoningLevel || DEFAULT_REASONING,
-  };
-  const haiku: HelperCandidate = {
-    providerId: FALLBACK_PROVIDER,
-    model: FALLBACK_MODEL,
-    reasoningLevel: options.reasoningLevel || DEFAULT_REASONING,
-  };
+const THREAD_CONTEXT_MAX_CHARS = 8_000;
+const LATEST_MESSAGE_MAX_CHARS = 3_000;
+const OLDER_MESSAGE_MAX_CHARS = 1_000;
 
-  const pct = (pid: string): number | null =>
-    usageByProvider ? maxApplicableUsagePercent(pid, usageByProvider[pid]) : null;
-  const isExhausted = (pid: string): boolean => {
-    const p = pct(pid);
-    return p !== null && p >= 100;
-  };
-
-  if (options.routingMode === "fixed") {
-    const primary: HelperCandidate = {
-      providerId: options.providerId,
-      model: options.model,
-      reasoningLevel: options.reasoningLevel || DEFAULT_REASONING,
-    };
-    const backup = primary.providerId === FALLBACK_PROVIDER ? gemini : haiku;
-    const ordered = [primary, ...(isAvailable(backup) ? [backup] : [])];
-    const notExhausted = ordered.filter((c) => !isExhausted(c.providerId));
-    return notExhausted.length > 0 ? notExhausted : ordered;
+// Fills the budget from the newest message back. Long messages keep their start and their end, because an agent's
+// question to the user usually comes last.
+export function formatThreadContext(messages: readonly ThreadMessage[]): string | null {
+  const blocks: string[] = [];
+  let used = 0;
+  for (const message of [...messages].reverse()) {
+    const text = clip(message.text, blocks.length < 2 ? LATEST_MESSAGE_MAX_CHARS : OLDER_MESSAGE_MAX_CHARS);
+    if (!text) continue;
+    if (used + text.length > THREAD_CONTEXT_MAX_CHARS) break;
+    blocks.unshift(`<message from="${message.role}">\n${text}\n</message>`);
+    used += text.length;
   }
-
-  // Auto mode: Gemini 4 Neon first; Haiku 5.5 first once Gemini is at 80% or more and Claude is not.
-  const gemPct = pct(DEFAULT_PROVIDER);
-  const claudePct = pct(FALLBACK_PROVIDER);
-  const preferHaiku = gemPct !== null && gemPct >= 80 && (claudePct === null || claudePct < 80);
-
-  return (preferHaiku ? [haiku, gemini] : [gemini, haiku]).filter(
-    (c) => isAvailable(c) && !isExhausted(c.providerId),
-  );
-}
-
-export function formatThreadContext(
-  items: readonly ConversationTurn[],
-  maxItems = 6,
-  maxChars = 1_600,
-): string | null {
-  if (items.length === 0) return null;
-  const recent = items.slice(-maxItems);
-  const lines: string[] = [];
-  let total = 0;
-  for (const item of recent) {
-    const clean = item.preview.replace(/\s+/g, " ").trim();
-    if (!clean) continue;
-    const line = `- ${item.role}: ${clean}`;
-    if (total + line.length > maxChars && lines.length > 0) break;
-    lines.push(line);
-    total += line.length + 1;
-  }
-  return lines.length > 0 ? lines.join("\n") : null;
+  return blocks.length > 0 ? blocks.join("\n") : null;
 }
 
 export function buildReframePrompt(options: {
   rawText: string;
   source: "voice" | "text";
-  projectName?: string | null;
-  projectSummary?: string | null;
-  threadTitle?: string | null;
-  threadContext?: string | null;
-  extraRules?: string | null;
+  projectName: string | null;
+  projectSummary: string | null;
+  threadTitle: string | null;
+  threadContext: string | null;
+  extraRules: string;
 }): string {
   const { rawText, source, projectName, projectSummary, threadTitle, threadContext } = options;
-  const extraRules = (options.extraRules ?? "")
+  const extraRules = options.extraRules
     .split("\n")
     .map((line) => line.trim().replace(/^-\s*/, ""))
     .filter(Boolean)
     .map((line) => `- ${line}`);
 
-  const contextBlocks: string[] = [];
-  if (projectName) contextBlocks.push(`Project: ${projectName}`);
-  if (projectSummary) contextBlocks.push(`Project context:\n${projectSummary}`);
-  if (threadTitle) contextBlocks.push(`Current thread title: ${threadTitle}`);
-  if (threadContext) contextBlocks.push(`Recent messages in this thread:\n${threadContext}`);
+  const sections: string[] = [];
+  if (projectName) sections.push(`<project name=${JSON.stringify(projectName)}>\n${projectSummary ?? ""}\n</project>`);
+  if (threadTitle || threadContext) {
+    sections.push(`<thread title=${JSON.stringify(threadTitle ?? "")}>\n${threadContext ?? ""}\n</thread>`);
+  }
+  sections.push(`<${source === "voice" ? "dictation" : "draft"}>\n${rawText.trim()}\n</${source === "voice" ? "dictation" : "draft"}>`);
 
   return [
-    "Treat this message as a completely independent prompt-rewrite request (ignore any earlier turns in this helper session). Do NOT use any tools, do NOT inspect files, and do NOT execute the task.",
-    "Rewrite the user's raw prompt below using Reframe + Sharpen so the coding agent in this thread understands it precisely on the first try.",
+    `Rewrite the author's ${source === "voice" ? "dictation" : "draft"} below into the prompt they would have typed with care to the coding agent of this thread. Do not carry it out and do not answer it.`,
     "",
     "Rules:",
-    "- Use the Project context and Recent messages so the rewrite names the actual codebase, files, components, and ongoing work.",
-    "- Keep the user's original language (English stays English, French stays French) and preserve explicit file paths, URLs, symbols, branches, and constraints verbatim.",
-    "- Match proportionality: small follow-ups/questions stay surgical (2-5 crisp lines); features, bugs, refactors, or architecture asks get exact engineering terminology, raw inputs to inspect, concrete methods, edge cases, and outside verification proof.",
-    "- For real implementation tasks, ask the agent to prototype/test choices an experiment can settle and leave product/preference choices to the user.",
-    "- No invented requirements, no filler, no meta commentary.",
+    "- <thread> is the only source for what the author refers to. When it settles a vague reference (\"it\", \"the other one\", \"the second point\"), write what it names: the file, feature, decision or message.",
+    "- When <thread> does not settle a reference (\"the usual machine\", \"my other project\"), or there is no <thread>, keep the author's own words for it. Never fill it in from anything else you know about the author, their projects, machines, tools or rules, and do not ask the agent to go and find out.",
+    "- <project> only gives names and paths. It never decides what a vague reference means.",
+    "- Never state a decision, an approval or a choice the author did not express. A correction (\"I meant X, not Y\") says what they meant, and nothing about what to do with X.",
+    "- Fix speech-to-text errors when the context shows the right word.",
+    "- Keep the author's language (French stays French). Keep file paths, URLs, symbols, branches and constraints verbatim.",
+    "- Match the size of the ask: a reply, a question or a small follow-up stays 1 to 5 crisp lines. A feature, bug, refactor or architecture ask gets precise engineering terms, the inputs to inspect, edge cases and how to verify the result.",
+    "- For real implementation tasks, ask the agent to settle by a test the choices a test can settle, and to leave product choices to the author.",
+    "- No invented requirement, no filler, and no note on how you read the author's words.",
     ...extraRules,
-    "- Return ONLY the final rewritten prompt wrapped inside <rewritten_prompt>...</rewritten_prompt> tags.",
     "",
-    `Input source: ${source}`,
-    ...(contextBlocks.length > 0 ? ["", ...contextBlocks] : []),
-    "",
-    "Raw user prompt:",
-    "<raw_prompt>",
-    rawText.trim(),
-    "</raw_prompt>",
+    ...sections,
   ].join("\n");
-}
-
-export function extractRewrittenPrompt(rawOutput: string | null | undefined): string | null {
-  if (!rawOutput || typeof rawOutput !== "string") return null;
-  const tagged = rawOutput.match(/<rewritten_prompt>([\s\S]*?)<\/rewritten_prompt>/i);
-  if (tagged) {
-    const inner = tagged[1].trim();
-    return inner.length > 0 ? inner : null;
-  }
-  // Only a reply that is one fenced block as a whole; a fence inside a prompt is part of the prompt.
-  const fenced = rawOutput.trim().match(/^```(?:draft|markdown|md|text)?\n([\s\S]*?)\n```$/i);
-  if (fenced) {
-    const inner = fenced[1].trim();
-    return inner.length > 0 ? inner : null;
-  }
-  const stripped = rawOutput.trim();
-  return stripped.length > 0 ? stripped : null;
 }
 
 export function applyReframedText<M extends MentionSpan>(

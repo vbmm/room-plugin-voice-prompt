@@ -19733,33 +19733,11 @@ function date4(params) {
 }
 
 // lib.ts
-var DEFAULT_PROVIDER = "acp-antigravity";
-var DEFAULT_MODEL = "gemini-4-neon";
+var DEFAULT_MODEL = "claude-code/claude-opus-5-5";
+var BACKUP_MODEL = "claude-code/claude-haiku-5-5";
 var DEFAULT_REASONING = "low";
-var FALLBACK_PROVIDER = "claude-code";
-var FALLBACK_MODEL = "claude-haiku-5-5";
 var DEFAULT_MIN_VOICE_WORDS = 5;
-var WARM_MAX_TURNS = 8;
-var WARM_IDLE_TTL_MS = 10 * 6e4;
 var PROJECT_CACHE_TTL_MS = 6e4;
-var USAGE_CACHE_TTL_MS = 3e4;
-function resolveEffectiveProjectId(params) {
-  const raw = params.targetThreadId ? params.threadFound ? params.threadProjectId : null : params.requestedProjectId;
-  if (!raw || raw === params.personalProjectId) return null;
-  return raw;
-}
-function canReuseWarmHelper(warm, candidate, scope, now) {
-  if (!warm) return false;
-  if (!scope.targetThreadId) return false;
-  if (warm.targetThreadId !== scope.targetThreadId) return false;
-  if (warm.targetProjectId !== scope.targetProjectId) return false;
-  if (warm.providerId !== candidate.providerId) return false;
-  if (warm.model !== candidate.model) return false;
-  if (warm.reasoningLevel !== candidate.reasoningLevel) return false;
-  if (warm.turnsUsed >= WARM_MAX_TURNS) return false;
-  if (now - warm.lastUsedAt >= WARM_IDLE_TTL_MS) return false;
-  return true;
-}
 function countWords(text) {
   const trimmed = text.trim();
   if (!trimmed) return 0;
@@ -19800,12 +19778,6 @@ function isIgnoredProjectEntry(name) {
   if (IGNORED_DIR_NAMES.has(name)) return true;
   return IGNORED_ASSET_RE.test(name) || IGNORED_NAME_RE.test(name);
 }
-function isTransientHelperError(err) {
-  const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err ?? "");
-  return /ThreadWaitUnreachableError|status error|Host is not connected|host_unavailable|ECONNRESET|ECONNREFUSED|socket hang up|fetch failed/i.test(
-    msg
-  );
-}
 function filterProjectFiles(files, maxCount = 20) {
   const out = [];
   for (const entry of files) {
@@ -19819,118 +19791,61 @@ function filterProjectFiles(files, maxCount = 20) {
   }
   return out;
 }
-function maxApplicableUsagePercent(providerId, entry) {
-  if (!entry) return null;
-  if (entry.status && entry.status !== "ok") return 100;
-  const windows = entry.windows;
-  if (!Array.isArray(windows) || windows.length === 0) return null;
-  let maxPct = null;
-  for (const w of windows) {
-    if (typeof w.usedPercent !== "number" || !Number.isFinite(w.usedPercent)) continue;
-    if (providerId === "acp-antigravity" && typeof w.label === "string" && /\b3p\b/i.test(w.label)) {
-      continue;
-    }
-    maxPct = maxPct === null ? w.usedPercent : Math.max(maxPct, w.usedPercent);
-  }
-  return maxPct;
+function clip(text, maxChars) {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxChars) return clean;
+  const half = Math.floor(maxChars / 2);
+  return `${clean.slice(0, half).trimEnd()} [\u2026] ${clean.slice(-half).trimStart()}`;
 }
-function selectHelperCandidates(usageByProvider, options) {
-  const available = options.availableProviders ?? null;
-  const isAvailable = (c) => available === null || available.has(c.providerId);
-  const gemini = {
-    providerId: DEFAULT_PROVIDER,
-    model: DEFAULT_MODEL,
-    reasoningLevel: options.reasoningLevel || DEFAULT_REASONING
-  };
-  const haiku = {
-    providerId: FALLBACK_PROVIDER,
-    model: FALLBACK_MODEL,
-    reasoningLevel: options.reasoningLevel || DEFAULT_REASONING
-  };
-  const pct = (pid) => usageByProvider ? maxApplicableUsagePercent(pid, usageByProvider[pid]) : null;
-  const isExhausted = (pid) => {
-    const p = pct(pid);
-    return p !== null && p >= 100;
-  };
-  if (options.routingMode === "fixed") {
-    const primary = {
-      providerId: options.providerId,
-      model: options.model,
-      reasoningLevel: options.reasoningLevel || DEFAULT_REASONING
-    };
-    const backup = primary.providerId === FALLBACK_PROVIDER ? gemini : haiku;
-    const ordered = [primary, ...isAvailable(backup) ? [backup] : []];
-    const notExhausted = ordered.filter((c) => !isExhausted(c.providerId));
-    return notExhausted.length > 0 ? notExhausted : ordered;
+var THREAD_CONTEXT_MAX_CHARS = 8e3;
+var LATEST_MESSAGE_MAX_CHARS = 3e3;
+var OLDER_MESSAGE_MAX_CHARS = 1e3;
+function formatThreadContext(messages) {
+  const blocks = [];
+  let used = 0;
+  for (const message of [...messages].reverse()) {
+    const text = clip(message.text, blocks.length < 2 ? LATEST_MESSAGE_MAX_CHARS : OLDER_MESSAGE_MAX_CHARS);
+    if (!text) continue;
+    if (used + text.length > THREAD_CONTEXT_MAX_CHARS) break;
+    blocks.unshift(`<message from="${message.role}">
+${text}
+</message>`);
+    used += text.length;
   }
-  const gemPct = pct(DEFAULT_PROVIDER);
-  const claudePct = pct(FALLBACK_PROVIDER);
-  const preferHaiku = gemPct !== null && gemPct >= 80 && (claudePct === null || claudePct < 80);
-  return (preferHaiku ? [haiku, gemini] : [gemini, haiku]).filter(
-    (c) => isAvailable(c) && !isExhausted(c.providerId)
-  );
-}
-function formatThreadContext(items, maxItems = 6, maxChars = 1600) {
-  if (items.length === 0) return null;
-  const recent = items.slice(-maxItems);
-  const lines = [];
-  let total = 0;
-  for (const item of recent) {
-    const clean = item.preview.replace(/\s+/g, " ").trim();
-    if (!clean) continue;
-    const line = `- ${item.role}: ${clean}`;
-    if (total + line.length > maxChars && lines.length > 0) break;
-    lines.push(line);
-    total += line.length + 1;
-  }
-  return lines.length > 0 ? lines.join("\n") : null;
+  return blocks.length > 0 ? blocks.join("\n") : null;
 }
 function buildReframePrompt(options) {
   const { rawText, source, projectName, projectSummary, threadTitle, threadContext } = options;
-  const extraRules = (options.extraRules ?? "").split("\n").map((line) => line.trim().replace(/^-\s*/, "")).filter(Boolean).map((line) => `- ${line}`);
-  const contextBlocks = [];
-  if (projectName) contextBlocks.push(`Project: ${projectName}`);
-  if (projectSummary) contextBlocks.push(`Project context:
-${projectSummary}`);
-  if (threadTitle) contextBlocks.push(`Current thread title: ${threadTitle}`);
-  if (threadContext) contextBlocks.push(`Recent messages in this thread:
-${threadContext}`);
+  const extraRules = options.extraRules.split("\n").map((line) => line.trim().replace(/^-\s*/, "")).filter(Boolean).map((line) => `- ${line}`);
+  const sections = [];
+  if (projectName) sections.push(`<project name=${JSON.stringify(projectName)}>
+${projectSummary ?? ""}
+</project>`);
+  if (threadTitle || threadContext) {
+    sections.push(`<thread title=${JSON.stringify(threadTitle ?? "")}>
+${threadContext ?? ""}
+</thread>`);
+  }
+  sections.push(`<${source === "voice" ? "dictation" : "draft"}>
+${rawText.trim()}
+</${source === "voice" ? "dictation" : "draft"}>`);
   return [
-    "Treat this message as a completely independent prompt-rewrite request (ignore any earlier turns in this helper session). Do NOT use any tools, do NOT inspect files, and do NOT execute the task.",
-    "Rewrite the user's raw prompt below using Reframe + Sharpen so the coding agent in this thread understands it precisely on the first try.",
+    `Rewrite the author's ${source === "voice" ? "dictation" : "draft"} below into the prompt they would have typed with care to the coding agent of this thread. Do not carry it out and do not answer it.`,
     "",
     "Rules:",
-    "- Use the Project context and Recent messages so the rewrite names the actual codebase, files, components, and ongoing work.",
-    "- Keep the user's original language (English stays English, French stays French) and preserve explicit file paths, URLs, symbols, branches, and constraints verbatim.",
-    "- Match proportionality: small follow-ups/questions stay surgical (2-5 crisp lines); features, bugs, refactors, or architecture asks get exact engineering terminology, raw inputs to inspect, concrete methods, edge cases, and outside verification proof.",
-    "- For real implementation tasks, ask the agent to prototype/test choices an experiment can settle and leave product/preference choices to the user.",
-    "- No invented requirements, no filler, no meta commentary.",
+    '- <thread> is the only source for what the author refers to. When it settles a vague reference ("it", "the other one", "the second point"), write what it names: the file, feature, decision or message.',
+    `- When <thread> does not settle a reference ("the usual machine", "my other project"), or there is no <thread>, keep the author's own words for it. Never fill it in from anything else you know about the author, their projects, machines, tools or rules, and do not ask the agent to go and find out.`,
+    "- <project> only gives names and paths. It never decides what a vague reference means.",
+    '- Never state a decision, an approval or a choice the author did not express. A correction ("I meant X, not Y") says what they meant, and nothing about what to do with X.',
+    "- Fix speech-to-text errors when the context shows the right word.",
+    "- Keep the author's language (French stays French). Keep file paths, URLs, symbols, branches and constraints verbatim.",
+    "- Match the size of the ask: a reply, a question or a small follow-up stays 1 to 5 crisp lines. A feature, bug, refactor or architecture ask gets precise engineering terms, the inputs to inspect, edge cases and how to verify the result.",
+    "- For real implementation tasks, ask the agent to settle by a test the choices a test can settle, and to leave product choices to the author.",
+    "- No invented requirement, no filler, and no note on how you read the author's words.",
     ...extraRules,
-    "- Return ONLY the final rewritten prompt wrapped inside <rewritten_prompt>...</rewritten_prompt> tags.",
     "",
-    `Input source: ${source}`,
-    ...contextBlocks.length > 0 ? ["", ...contextBlocks] : [],
-    "",
-    "Raw user prompt:",
-    "<raw_prompt>",
-    rawText.trim(),
-    "</raw_prompt>"
+    ...sections
   ].join("\n");
-}
-function extractRewrittenPrompt(rawOutput) {
-  if (!rawOutput || typeof rawOutput !== "string") return null;
-  const tagged = rawOutput.match(/<rewritten_prompt>([\s\S]*?)<\/rewritten_prompt>/i);
-  if (tagged) {
-    const inner = tagged[1].trim();
-    return inner.length > 0 ? inner : null;
-  }
-  const fenced = rawOutput.trim().match(/^```(?:draft|markdown|md|text)?\n([\s\S]*?)\n```$/i);
-  if (fenced) {
-    const inner = fenced[1].trim();
-    return inner.length > 0 ? inner : null;
-  }
-  const stripped = rawOutput.trim();
-  return stripped.length > 0 ? stripped : null;
 }
 
 // server.ts
@@ -19940,52 +19855,37 @@ var rpcContract = defineRpcContract({
       text: external_exports.string().min(1).max(16e3),
       source: external_exports.enum(["voice", "text"]),
       projectId: external_exports.string().nullable().optional(),
-      threadId: external_exports.string().nullable().optional(),
-      requestId: external_exports.string().max(100).optional()
+      threadId: external_exports.string().nullable().optional()
     }),
     output: external_exports.object({
       rewritten: external_exports.string().min(1),
       skipped: external_exports.boolean(),
-      providerId: external_exports.string(),
       model: external_exports.string(),
-      warmHit: external_exports.boolean(),
       usedThreadContext: external_exports.boolean(),
       usedProjectContext: external_exports.boolean()
     })
-  },
-  cancel: {
-    input: external_exports.object({
-      requestId: external_exports.string().min(1).max(100)
-    }),
-    output: external_exports.object({
-      cancelled: external_exports.boolean()
-    })
   }
 });
-var REFRAME_TIMEOUT_MS = 45e3;
-var LOOKUP_TIMEOUT_MS = 3e3;
-var TURN_START_TIMEOUT_MS = 15e3;
-var TRANSIENT_RETRY_DELAY_MS = 1500;
-function sleepWithAbort(ms, signal) {
-  if (signal.aborted) return Promise.reject(new Error("Reframe cancelled."));
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(new Error("Reframe cancelled."));
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
+var MODEL_TIMEOUT_MS = 22e3;
+var configSchema = external_exports.object({
+  autoReframeVoice: external_exports.boolean().catch(true),
+  minVoiceWords: external_exports.number().min(0).catch(DEFAULT_MIN_VOICE_WORDS),
+  extraRules: external_exports.string().catch(""),
+  rewriteModel: external_exports.string().trim().min(1).catch(DEFAULT_MODEL),
+  reasoningLevel: external_exports.enum(["low", "medium", "high"]).catch(DEFAULT_REASONING)
+});
+var REWRITE_SCHEMA = {
+  type: "object",
+  properties: { rewritten_prompt: { type: "string" } },
+  required: ["rewritten_prompt"],
+  additionalProperties: false
+};
 function voicePromptPlugin(room) {
   const settings = room.settings.define({
     autoReframeVoice: {
       type: "boolean",
       label: "Auto-reframe Voice Mode transcripts",
-      description: "Automatically reframe & sharpen transcripts from Cloudroom Voice Mode using a separate hidden helper agent with thread + project context.",
+      description: "Automatically reframe & sharpen transcripts from Cloudroom Voice Mode, using the messages of the thread you dictate in.",
       default: true
     },
     minVoiceWords: {
@@ -20001,132 +19901,33 @@ function voicePromptPlugin(room) {
       experimental_multiline: true,
       default: ""
     },
-    routingMode: {
-      type: "select",
-      label: "Helper routing mode",
-      description: "Auto tries Gemini 4 Neon (Antigravity), then Claude Haiku 5.5 (Claude Code), among the providers you are signed in to; it puts Haiku first once Gemini is at 80% of a usage limit and skips providers at 100%. Fixed uses the provider and model below, with the other one as backup.",
-      options: ["auto", "fixed"],
-      experimental_optionLabels: { auto: "Auto", fixed: "Fixed" },
-      default: "auto"
-    },
-    providerId: {
+    rewriteModel: {
       type: "string",
-      label: "Fixed helper provider",
-      description: "Provider id used in fixed mode, as listed by `room-cli provider list` (for example acp-antigravity or claude-code).",
-      default: DEFAULT_PROVIDER
-    },
-    model: {
-      type: "string",
-      label: "Fixed helper model",
-      description: "Model id used in fixed mode (for example gemini-4-neon or claude-haiku-5-5).",
+      label: "Rewrite model",
+      description: `The model that rewrites, as <service>/<model>. \`room-cli settings ai-services\` lists the services. If it fails, ${BACKUP_MODEL} takes over.`,
       default: DEFAULT_MODEL
     },
     reasoningLevel: {
       type: "select",
-      label: "Helper reasoning level",
-      description: "Reasoning level for the helper agent. Low is fastest.",
+      label: "Reasoning level",
+      description: "Reasoning level of the rewrite model. Low is fastest.",
       options: ["low", "medium", "high"],
       experimental_optionLabels: { low: "Low", medium: "Medium", high: "High" },
       default: DEFAULT_REASONING
     }
   });
-  let warmThread = null;
-  let helperQueue = Promise.resolve();
-  let cachedPersonalProjectId = null;
-  let warmIdleTimer = null;
-  let disposed = false;
   const projectCache = /* @__PURE__ */ new Map();
-  const activeRequests = /* @__PURE__ */ new Map();
-  async function deleteThreadQuietly(threadId, stopFirst = false) {
-    if (stopFirst) {
-      await room.sdk.threads.stop({ threadId }).catch(() => void 0);
-    }
-    await room.sdk.threads.delete({ threadId, childThreadsConfirmed: true }).catch((err) => {
-      room.log.warn(`failed to delete hidden reframe thread ${threadId}: ${String(err)}`);
-    });
-  }
-  async function dropWarmThread(stopFirst = false) {
-    const current = warmThread;
-    warmThread = null;
-    if (current) {
-      await deleteThreadQuietly(current.threadId, stopFirst);
-    }
-  }
-  function scheduleWarmIdleDrop() {
-    if (warmIdleTimer) clearTimeout(warmIdleTimer);
-    if (disposed) return;
-    warmIdleTimer = setTimeout(() => {
-      warmIdleTimer = null;
-      void runSerialized(async () => {
-        if (warmThread && Date.now() - warmThread.lastUsedAt >= WARM_IDLE_TTL_MS) {
-          await dropWarmThread(false);
-        }
-      });
-    }, WARM_IDLE_TTL_MS);
-    warmIdleTimer.unref?.();
-  }
-  room.onDispose(async () => {
-    disposed = true;
-    if (warmIdleTimer) clearTimeout(warmIdleTimer);
-    for (const req of activeRequests.values()) {
-      req.aborted = true;
-      req.controller.abort();
-      if (req.threadId && req.threadId !== warmThread?.threadId) {
-        await deleteThreadQuietly(req.threadId, true);
-      }
-    }
-    activeRequests.clear();
-    await dropWarmThread(true);
-  });
-  async function resolvePersonalProjectId() {
-    if (cachedPersonalProjectId) return cachedPersonalProjectId;
-    const projects = await room.sdk.projects.list({ includePersonal: true });
-    const personal = projects.find((p) => p.kind === "personal");
-    if (!personal) throw new Error("Voice Prompt needs Cloudroom's Personal project to run its helper agent.");
-    cachedPersonalProjectId = personal.id;
-    return personal.id;
-  }
-  function cachedLookup(name, load) {
-    let value = null;
-    let fetchedAt = 0;
-    let inFlight = null;
-    const refresh = () => {
-      inFlight ??= load().then((next) => {
-        value = next;
-        fetchedAt = Date.now();
-      }).catch((err) => room.log.warn(`${name} lookup failed: ${String(err)}`)).finally(() => {
-        inFlight = null;
-      });
-      return inFlight;
-    };
-    return async () => {
-      if (Date.now() - fetchedAt < USAGE_CACHE_TTL_MS) return value;
-      const pending = refresh();
-      if (fetchedAt > 0) return value;
-      await Promise.race([pending, new Promise((resolve) => setTimeout(resolve, LOOKUP_TIMEOUT_MS))]);
-      return value;
-    };
-  }
-  const getReadyProviders = cachedLookup("providerStates", async () => {
-    const res = await room.sdk.system.providerStates();
-    return new Set(res.providers.filter((p) => p.status === "ready").map((p) => p.providerId));
-  });
-  const getUsageLimits = cachedLookup("usageLimits", async () => {
-    const raw = await room.sdk.system.usageLimits();
-    return raw && typeof raw === "object" ? raw : null;
-  });
   async function gatherThreadContext(threadId) {
-    if (!threadId) {
-      return { found: false, threadTitle: null, threadContext: null, threadProjectId: null };
-    }
-    const [threadRes, outlineRes] = await Promise.all([
+    const [thread, timeline] = await Promise.all([
       room.sdk.threads.get({ threadId }).catch(() => null),
-      room.sdk.threads.conversationOutline({ threadId }).catch(() => null)
+      room.sdk.threads.timeline({ threadId, segmentLimit: "6" }).catch(() => null)
     ]);
-    const threadTitle = threadRes?.title ?? null;
-    const threadProjectId = threadRes?.projectId ?? null;
-    const threadContext = outlineRes ? formatThreadContext(outlineRes.items, 6, 1600) : null;
-    return { found: threadRes != null, threadTitle, threadContext, threadProjectId };
+    const messages = (timeline?.rows ?? []).filter((row) => row.kind === "conversation");
+    return {
+      threadTitle: thread?.title ?? null,
+      threadContext: formatThreadContext(messages),
+      threadProjectId: thread?.projectId ?? null
+    };
   }
   async function readSnippetFile(projectId, path, maxChars) {
     try {
@@ -20193,10 +19994,8 @@ function voicePromptPlugin(room) {
       return [];
     }
   }
-  async function gatherProjectContext(projectId, personalProjectId) {
-    if (!projectId || projectId === personalProjectId) {
-      return { projectName: null, projectSummary: null };
-    }
+  async function gatherProjectContext(projectId) {
+    if (!projectId) return { projectName: null, projectSummary: null };
     const now = Date.now();
     const cached2 = projectCache.get(projectId);
     if (cached2 && cached2.expiresAt > now) {
@@ -20257,252 +20056,60 @@ ${manifest.text}`);
     });
     return { projectName, projectSummary };
   }
-  async function runSerialized(fn) {
-    const prev = helperQueue;
-    let release;
-    helperQueue = new Promise((resolve) => {
-      release = resolve;
-    });
-    await prev.catch(() => void 0);
-    try {
-      return await fn();
-    } finally {
-      release();
-    }
-  }
-  async function runWithCandidate(params) {
-    const { personalProjectId, candidate, scope, prompt, activeReq } = params;
-    const now = Date.now();
-    const canReuseWarm = canReuseWarmHelper(warmThread, candidate, scope, now);
-    if (warmThread && !canReuseWarm) {
-      await dropWarmThread(false);
-    }
-    if (activeReq.aborted) {
-      throw new Error("Reframe cancelled.");
-    }
-    const spawnHelper = async () => {
-      if (disposed) throw new Error("Voice Prompt is unloading.");
-      if (activeReq.aborted) throw new Error("Reframe cancelled.");
-      const spawned = await room.sdk.threads.spawn({
-        projectId: personalProjectId,
-        environment: { type: "project-default" },
-        providerId: candidate.providerId,
-        model: candidate.model,
-        reasoningLevel: candidate.reasoningLevel,
-        prompt,
-        title: "Prompt reframe (helper)",
-        visibility: "hidden"
-      });
-      activeReq.threadId = spawned.id;
-      if (scope.targetThreadId !== null) {
-        warmThread = {
-          threadId: spawned.id,
-          providerId: candidate.providerId,
-          model: candidate.model,
-          reasoningLevel: candidate.reasoningLevel,
-          targetThreadId: scope.targetThreadId,
-          targetProjectId: scope.targetProjectId,
-          turnsUsed: 0,
-          lastUsedAt: Date.now()
-        };
-      }
-      return spawned.id;
-    };
-    let threadId;
-    let warmHit = false;
-    if (canReuseWarm && warmThread) {
-      threadId = warmThread.threadId;
-      activeReq.threadId = threadId;
-      warmHit = true;
+  async function rewrite(prompt, model, reasoningEffort) {
+    let lastError;
+    for (const candidate of /* @__PURE__ */ new Set([model, BACKUP_MODEL])) {
       try {
-        const [last] = await room.sdk.threads.events.list({ threadId, order: "desc", limit: "1" });
-        const sent = await room.sdk.threads.send({
-          threadId,
-          mode: "start",
-          input: [{ type: "text", text: prompt, mentions: [] }]
+        const answer = await room.experimental_aiServices.complete({
+          prompt,
+          outputSchema: REWRITE_SCHEMA,
+          model: candidate,
+          reasoningEffort,
+          timeoutMs: MODEL_TIMEOUT_MS
         });
-        if (sent.delivery !== "sent") throw new Error("the helper queued the message instead of starting a turn");
-        const started = await room.sdk.threads.events.wait({
-          threadId,
-          afterSeq: last ? String(last.seq) : void 0,
-          type: "turn/started",
-          waitMs: String(TURN_START_TIMEOUT_MS),
-          signal: activeReq.controller.signal
-        });
-        if (!started) throw new Error("the helper did not start a turn");
+        const rewritten = typeof answer.rewritten_prompt === "string" ? answer.rewritten_prompt.trim() : "";
+        if (!rewritten) throw new Error("The model returned an empty rewrite.");
+        return { rewritten, model: candidate };
       } catch (err) {
-        if (activeReq.aborted) {
-          await dropWarmThread(true);
-          throw new Error("Reframe cancelled.");
-        }
-        room.log.warn(`warm helper ${threadId} unusable, spawning a new one: ${String(err)}`);
-        await dropWarmThread(true);
-        warmHit = false;
-        threadId = await spawnHelper();
+        lastError = err;
+        room.log.warn(`rewrite with ${candidate} failed: ${String(err)}`);
       }
-    } else {
-      threadId = await spawnHelper();
     }
-    try {
-      await room.sdk.threads.wait({
-        threadId,
-        status: "idle",
-        timeoutMs: REFRAME_TIMEOUT_MS,
-        signal: activeReq.controller.signal
-      });
-      if (activeReq.aborted) {
-        throw new Error("Reframe cancelled.");
-      }
-      const out = await room.sdk.threads.output({ threadId });
-      const rewritten = extractRewrittenPrompt(out.output);
-      if (!rewritten) {
-        throw new Error("Helper agent returned an empty rewrite.");
-      }
-      if (warmThread && warmThread.threadId === threadId) {
-        warmThread.turnsUsed += 1;
-        warmThread.lastUsedAt = Date.now();
-        if (warmThread.turnsUsed >= WARM_MAX_TURNS) {
-          await dropWarmThread(false);
-        } else {
-          scheduleWarmIdleDrop();
-        }
-      } else {
-        await deleteThreadQuietly(threadId, false);
-      }
-      return { rewritten, warmHit };
-    } catch (err) {
-      if (warmThread?.threadId === threadId) {
-        await dropWarmThread(true);
-      } else {
-        await deleteThreadQuietly(threadId, true);
-      }
-      throw err;
-    }
+    throw lastError;
   }
   room.rpc.register(rpcContract, {
-    async cancel({ requestId }) {
-      const req = activeRequests.get(requestId);
-      if (!req) return { cancelled: false };
-      req.aborted = true;
-      req.controller.abort();
-      if (req.threadId) {
-        await room.sdk.threads.stop({ threadId: req.threadId }).catch(() => void 0);
-      }
-      return { cancelled: true };
-    },
-    async reframe({ text, source, projectId, threadId, requestId }) {
-      const cfg = await settings.get();
-      const autoReframeVoice = cfg.autoReframeVoice !== false;
-      const minVoiceWords = typeof cfg.minVoiceWords === "number" && Number.isFinite(cfg.minVoiceWords) && cfg.minVoiceWords >= 0 ? Math.floor(cfg.minVoiceWords) : DEFAULT_MIN_VOICE_WORDS;
-      if (source === "voice" && (!autoReframeVoice || !shouldAutoReframeVoice(text, minVoiceWords))) {
+    async reframe({ text, source, projectId, threadId }) {
+      const cfg = configSchema.parse(await settings.get());
+      if (source === "voice" && (!cfg.autoReframeVoice || !shouldAutoReframeVoice(text, cfg.minVoiceWords))) {
         return {
           rewritten: text.trim(),
           skipped: true,
-          providerId: "none",
           model: "none",
-          warmHit: false,
           usedThreadContext: false,
           usedProjectContext: false
         };
       }
-      const routingMode = cfg.routingMode === "fixed" ? "fixed" : "auto";
-      const providerId = typeof cfg.providerId === "string" && cfg.providerId.trim() ? cfg.providerId.trim() : DEFAULT_PROVIDER;
-      const model = typeof cfg.model === "string" && cfg.model.trim() ? cfg.model.trim() : DEFAULT_MODEL;
-      const reasoningLevel = typeof cfg.reasoningLevel === "string" && cfg.reasoningLevel.trim() ? cfg.reasoningLevel.trim() : DEFAULT_REASONING;
-      const extraRules = typeof cfg.extraRules === "string" ? cfg.extraRules : "";
-      const reqKey = requestId ?? `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const activeReq = {
-        threadId: null,
-        aborted: false,
-        controller: new AbortController()
-      };
-      activeRequests.set(reqKey, activeReq);
-      const targetThreadId = typeof threadId === "string" && threadId.trim() ? threadId.trim() : null;
-      const requestedProjectId = typeof projectId === "string" && projectId.trim() ? projectId.trim() : null;
-      try {
-        const [personalProjectId, threadInfo, usageMap, availableProviders] = await Promise.all([
-          resolvePersonalProjectId(),
-          gatherThreadContext(targetThreadId),
-          getUsageLimits(),
-          getReadyProviders()
-        ]);
-        const effectiveProjectId = resolveEffectiveProjectId({
-          targetThreadId,
-          requestedProjectId,
-          threadFound: threadInfo.found,
-          threadProjectId: threadInfo.threadProjectId,
-          personalProjectId
-        });
-        const projectInfo = await gatherProjectContext(effectiveProjectId, personalProjectId);
-        const scope = {
-          targetThreadId,
-          targetProjectId: effectiveProjectId
-        };
-        const prompt = buildReframePrompt({
+      const thread = threadId ? await gatherThreadContext(threadId) : null;
+      const project = await gatherProjectContext(thread ? thread.threadProjectId : projectId ?? null);
+      const result = await rewrite(
+        buildReframePrompt({
           rawText: text,
           source,
-          projectName: projectInfo.projectName,
-          projectSummary: projectInfo.projectSummary,
-          threadTitle: threadInfo.threadTitle,
-          threadContext: threadInfo.threadContext,
-          extraRules
-        });
-        const candidates = selectHelperCandidates(usageMap, {
-          routingMode,
-          providerId,
-          model,
-          reasoningLevel,
-          availableProviders
-        });
-        if (candidates.length === 0) {
-          throw new Error(
-            "No helper agent is ready: Voice Prompt needs Antigravity or Claude Code signed in and under its usage limit. To use another provider, set the routing mode to fixed."
-          );
-        }
-        const usedThreadContext = Boolean(threadInfo.threadContext);
-        const usedProjectContext = Boolean(projectInfo.projectSummary || projectInfo.projectName);
-        return await runSerialized(async () => {
-          let lastErr = null;
-          for (const candidate of candidates) {
-            for (let attempt = 0; attempt < 2; attempt++) {
-              if (activeReq.aborted) throw new Error("Reframe cancelled.");
-              try {
-                const { rewritten, warmHit } = await runWithCandidate({
-                  personalProjectId,
-                  candidate,
-                  scope,
-                  prompt,
-                  activeReq
-                });
-                return {
-                  rewritten,
-                  skipped: false,
-                  providerId: candidate.providerId,
-                  model: candidate.model,
-                  warmHit,
-                  usedThreadContext,
-                  usedProjectContext
-                };
-              } catch (err) {
-                lastErr = err;
-                if (activeReq.aborted) throw err;
-                const retryable = attempt === 0 && isTransientHelperError(err);
-                room.log.warn(
-                  `helper ${candidate.providerId}/${candidate.model} failed (attempt ${attempt + 1}${retryable ? ", retrying" : ""}): ${String(err)}`
-                );
-                if (retryable) {
-                  await sleepWithAbort(TRANSIENT_RETRY_DELAY_MS, activeReq.controller.signal);
-                  continue;
-                }
-                break;
-              }
-            }
-          }
-          throw lastErr instanceof Error ? lastErr : new Error(String(lastErr ?? "All helper candidates failed."));
-        });
-      } finally {
-        activeRequests.delete(reqKey);
-      }
+          projectName: project.projectName,
+          projectSummary: project.projectSummary,
+          threadTitle: thread?.threadTitle ?? null,
+          threadContext: thread?.threadContext ?? null,
+          extraRules: cfg.extraRules
+        }),
+        cfg.rewriteModel,
+        cfg.reasoningLevel
+      );
+      return {
+        ...result,
+        skipped: false,
+        usedThreadContext: Boolean(thread?.threadContext),
+        usedProjectContext: Boolean(project.projectName)
+      };
     }
   });
   room.log.info("loaded");

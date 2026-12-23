@@ -2,7 +2,7 @@
   "name": "room-plugin-voice-prompt",
   "version": "0.6.0",
   "type": "module",
-  "description": "Rewrites Cloudroom voice transcripts, and typed prompts on demand, into clear agent prompts using a hidden helper agent.",
+  "description": "Rewrites Cloudroom voice transcripts, and typed prompts on demand, into clear agent prompts, using only the thread you are in.",
   "license": "MIT",
   "author": "vbmm (https://github.com/vbmm)",
   "homepage": "https://github.com/vbmm/room-plugin-voice-prompt#readme",
@@ -25,7 +25,7 @@
   },
   "room": {
     "name": "Voice Prompt",
-    "description": "Rewrites voice transcripts, and typed prompts on demand, into clear agent prompts with a hidden helper agent.",
+    "description": "Rewrites voice transcripts, and typed prompts on demand, into clear agent prompts, using only the thread you are in.",
     "branding": {
       "icon": "./assets/icon.svg"
     },
