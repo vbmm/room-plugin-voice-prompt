@@ -19909,8 +19909,10 @@ function rankModels(services) {
   return entries.sort((a, b) => a.weight - b.weight || a.newerVersions - b.newerVersions).map(({ value, label, newerVersions }) => ({ value, label, newest: newerVersions === 0 }));
 }
 function modelOptions(services, kept) {
-  const always = [kept, DEFAULT_MODEL].filter((value) => value !== null);
-  const options = rankModels(services).filter(({ value, newest }) => newest || always.includes(value)).map(({ value, label }) => ({ value, label }));
+  const ranked = rankModels(services);
+  const typedFor = kept === null ? null : findModel(kept, ranked);
+  const always = [kept, typedFor, DEFAULT_MODEL].filter((value) => value !== null);
+  const options = ranked.filter(({ value, newest }) => newest || always.includes(value)).map(({ value, label }) => ({ value, label }));
   for (const value of new Set(always)) {
     if (!options.some((option) => option.value === value)) options.push({ value, label: `${value} (not listed now)` });
   }

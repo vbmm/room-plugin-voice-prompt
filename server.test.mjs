@@ -514,3 +514,17 @@ test("an older model that was selected before the update stays selected, until a
   assert.deepEqual(h.field().options, [HAIKU, DEFAULT]);
   h.close();
 });
+
+test("a typed name for an older model is moved too, even when its service answers only later", async () => {
+  const claude = [...CATALOG["claude-code"], ["claude-haiku-4-5", "Haiku 4.5"]];
+  const catalog = { ...CATALOG, "claude-code": new Error("not started") };
+  const h = await createHarness({ catalog, settings: { rewriteModel: "Haiku 4.5" } });
+  await settle();
+  assert.equal(h.selected(), "Haiku 4.5");
+  catalog["claude-code"] = claude;
+  await h.load();
+  await settle();
+  assert.equal(h.selected(), "claude-code/claude-haiku-4-5");
+  assert.ok(!h.field().options.includes("Haiku 4.5"));
+  h.close();
+});

@@ -79,8 +79,11 @@ export function rankModels(services: readonly ServiceModels[]): RankedModel[] {
 // The menu shows the newest version of each model. Cloudroom drops a stored value that a menu does not list, and refuses
 // a menu without its default, so the model to keep and the default stay in it whatever their version.
 export function modelOptions(services: readonly ServiceModels[], kept: string | null): ModelOption[] {
-  const always = [kept, DEFAULT_MODEL].filter((value) => value !== null);
-  const options = rankModels(services)
+  const ranked = rankModels(services);
+  // A name typed by hand also brings the model it stands for, so that the plugin can select it.
+  const typedFor = kept === null ? null : findModel(kept, ranked);
+  const always = [kept, typedFor, DEFAULT_MODEL].filter((value) => value !== null);
+  const options = ranked
     .filter(({ value, newest }) => newest || always.includes(value))
     .map(({ value, label }) => ({ value, label }));
   for (const value of new Set(always)) {
