@@ -359,8 +359,11 @@ test("a typed prompt whose rewrite never answers is given back to the author", {
 });
 
 test("after unmount, a wrapper that could not be unhooked only passes requests on", async () => {
-  const outer = window.fetch; // another script wrapped fetch on top of ours
-  window.fetch = (input, init) => outer(input, init);
+  // Another script wrapped both on top of ours.
+  const outerFetch = window.fetch;
+  window.fetch = (input, init) => outerFetch(input, init);
+  const outerSend = WebSocket.prototype.send;
+  WebSocket.prototype.send = function (data) { outerSend.call(this, data); };
   controller.abort();
   dispose?.();
   assert.equal((await poll("job_3")).text, RAW);

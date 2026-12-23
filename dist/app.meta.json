@@ -5,7 +5,7 @@
   "pluginId": "voice-prompt",
   "pluginVersion": "0.8.0",
   "builtWith": {
-    "roomVersion": "0.0.0-dev",
+    "roomVersion": "217.0.0",
     "pluginSdkVersion": "0.6.64"
   }
 }
