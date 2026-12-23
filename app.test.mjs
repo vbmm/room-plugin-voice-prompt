@@ -13,6 +13,7 @@ const json = (body, status = 200) => new Response(JSON.stringify(body), { status
 const calls = [];
 const rpcBodies = [];
 let rpcFails = false;
+let rpcHangs = false;
 let nextJobId = "job_1";
 let jobStatus = { status: "completed", text: RAW };
 
@@ -21,6 +22,9 @@ const baseFetch = async (input, init) => {
   calls.push(url);
   if (url.includes("/rpc/reframe")) {
     if (rpcFails) return json({ ok: false, error: { message: "boom" } }, 500);
+    if (rpcHangs) {
+      return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }));
+    }
     const body = JSON.parse(init.body);
     rpcBodies.push(body);
     return json({ rewritten: `REWRITTEN: ${body.text}`, skipped: false, model: "m" });
@@ -102,13 +106,14 @@ const reactStub = {
   useRef: (init) => ({ current: init }),
   useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
 };
+const element = (type, props) => ({ type, props });
 const sdkStub = {
   definePluginApp: (setup) => ({ setup, __roomPluginApp: true }),
   useComposer: () => currentComposer,
   useSettings: () => ({ values: { autoReframeVoice: true, minVoiceWords: 5 }, isLoading: false }),
 };
 globalThis.__roomPluginRuntime = new Proxy(
-  { react: reactStub, pluginSdkApp: sdkStub, jsxRuntime: { jsx: () => null, jsxs: () => null, Fragment: "fragment" } },
+  { react: reactStub, pluginSdkApp: sdkStub, jsxRuntime: { jsx: element, jsxs: element, Fragment: "fragment" } },
   { get: (t, k) => t[k] ?? sdkStub },
 );
 
@@ -134,6 +139,14 @@ function mountComposer(key, scope, text = "") {
   return currentComposer;
 }
 
+// What the banner says once its effects have run. Empty when it shows nothing.
+function bannerText(key, scope, text) {
+  mountComposer(key, scope, text);
+  const read = (node) =>
+    typeof node === "string" ? node : Array.isArray(node) ? node.map(read).join("") : node ? read(node.props.children) : "";
+  return read(customization.banners[0].component());
+}
+
 function startJob(jobId, clientId) {
   nextJobId = jobId;
   const body = new FormData();
@@ -147,6 +160,7 @@ beforeEach(() => {
   calls.length = 0;
   rpcBodies.length = 0;
   rpcFails = false;
+  rpcHangs = false;
   recordings = new Map();
   storeCreated = false;
   visibleThread = null;
@@ -203,30 +217,23 @@ test("a retry after a page reload still goes to the recording's thread", async (
   assert.equal(rpcBodies[0].threadId, "thr_A");
 });
 
-test("a request without a recording id uses the only recording there is", async () => {
-  record(1001, threadDraft("thr_A"));
-  look("thr_B");
-  await window.fetch("/__cloud/transcribe", { method: "POST", body: JSON.stringify({ action: "transcribe", key: "k", parts: 1 }) });
-  await poll("job_started_before_a_plugin_reload");
-  assert.deepEqual(rpcBodies.map((body) => body.threadId), ["thr_A", "thr_A"]);
-});
-
 test("when the recording's thread is not known, no thread is guessed", async () => {
   look("thr_B");
   const cases = {
-    "several recordings and no id": () => { record(1001, threadDraft("thr_A")); record(1002, threadDraft("thr_B")); },
-    "no recording left": () => {},
-    "a recording saved without its draft": () => record(1001, null),
-    "a draft that is not a thread": () => record(1001, { kind: "automation-edit", automationId: "auto_1" }),
-    "a draft Cloudroom changed the shape of": () => record(1001, { kind: "thread", id: "thr_A" }),
-    "no recording database": () => { recordings = null; },
-    "a recording database that never answers": () => { recordings = "stuck"; },
+    "no id, and one recording kept from another thread": () => record(1001, threadDraft("thr_A")),
+    "no id, and several recordings": () => { record(1001, threadDraft("thr_A")); record(1002, threadDraft("thr_B")); },
+    "an id that is not in the store": () => { record(1001, threadDraft("thr_A")); return "2002"; },
+    "a recording saved without its draft": () => { record(1001, null); return "1001"; },
+    "a draft that is not a thread": () => { record(1001, { kind: "automation-edit", automationId: "auto_1" }); return "1001"; },
+    "a draft Cloudroom changed the shape of": () => { record(1001, { kind: "thread", id: "thr_A" }); return "1001"; },
+    "no recording database": () => { recordings = null; return "1001"; },
+    "a recording database that never answers": () => { recordings = "stuck"; return "1001"; },
   };
   for (const [name, arrange] of Object.entries(cases)) {
     recordings = new Map();
     rpcBodies.length = 0;
-    arrange();
-    await window.fetch("/__cloud/transcribe", { method: "POST" });
+    await startJob("job_unknown", arrange());
+    await poll("job_unknown");
     assert.equal(rpcBodies[0].threadId, null, name);
     assert.equal(rpcBodies[0].projectId, null, name);
   }
@@ -251,6 +258,52 @@ test("typed prompts use their composer's own scope, and never the thread in the 
   await rewrite({ kind: "thread", threadId: "thr_A" });
   await rewrite({ kind: "some-future-kind" });
   assert.deepEqual(rpcBodies.map((body) => body.threadId), ["thr_A", null]);
+});
+
+test("a rewrite made for thread A offers its Undo in A only, whatever thread B's draft looks like", async () => {
+  const inA = { kind: "thread", threadId: "thr_A" };
+  const inB = { kind: "thread", threadId: "thr_B" };
+  record(1005, threadDraft("thr_A"));
+  await startJob("job_undo_A", "1005");
+  const rewritten = (await poll("job_undo_A")).text;
+  record(1006, threadDraft("thr_C"));
+  await startJob("job_undo_C", "1006");
+  await poll("job_undo_C");
+
+  assert.equal(bannerText("undo-B", inB, `In this thread, ${RAW}`), "");
+  assert.equal(bannerText("undo-B", inB, rewritten), "");
+  assert.match(bannerText("undo-A", inA, rewritten), /Undo to raw/);
+});
+
+test("deleting a recording while it is rewritten stops the rewrite, with no error to show", { timeout: 2_000 }, async () => {
+  const scope = { kind: "thread", threadId: "thr_A" };
+  mountComposer("deleted", scope);
+  record(1007, threadDraft("thr_A"));
+  await startJob("job_deleted", "1007");
+  rpcHangs = true;
+  const recording = new AbortController();
+  const answer = window.fetch(`${JOBS}/job_deleted`, { signal: recording.signal });
+  while (!calls.some((url) => url.includes("/rpc/reframe"))) await new Promise(setImmediate);
+  assert.match(bannerText("deleted", scope, ""), /Reframing/);
+
+  recording.abort();
+  assert.equal((await (await answer).json()).text, RAW);
+  assert.equal(bannerText("deleted", scope, ""), "");
+});
+
+test("a typed prompt whose rewrite never answers is given back to the author", { timeout: 2_000 }, async (t) => {
+  const timeLimit = new AbortController();
+  t.mock.method(AbortSignal, "timeout", () => timeLimit.signal);
+  rpcHangs = true;
+  const scope = { kind: "thread", threadId: "thr_A" };
+  const composer = mountComposer("stuck", scope, "tidy up the settings page please");
+  const locks = [];
+  composer.setInputLock = (locked) => locks.push(locked);
+  const run = customization.plusMenu[0].run({ composer });
+  timeLimit.abort(new DOMException("signal timed out", "TimeoutError"));
+  await run;
+  assert.deepEqual(locks, [true, false]);
+  assert.match(bannerText("stuck", scope, composer.text), /raw prompt kept/);
 });
 
 test("after unmount, a wrapper that could not be unhooked only passes requests on", async () => {

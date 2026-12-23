@@ -68,10 +68,10 @@ function createHarness({ settings = {}, complete } = {}) {
     },
     rpc: { register: (_contract, h) => { handlers = h; } },
     experimental_aiServices: {
-      complete: async ({ prompt, model }) => {
+      complete: async ({ prompt, model, timeoutMs }) => {
         modelInputs.push(prompt);
         modelsAsked.push(model);
-        return complete ? complete({ prompt, model }) : { rewritten_prompt: `rewrite ${modelInputs.length}` };
+        return complete ? complete({ prompt, model, timeoutMs }) : { rewritten_prompt: `rewrite ${modelInputs.length}` };
       },
     },
     sdk: {
@@ -208,6 +208,22 @@ test("the backup model gets the same prompt when the first one fails, and a doub
 
   const down = createHarness({ complete: () => ({ rewritten_prompt: "  " }) });
   await assert.rejects(down.dictate(VAGUE, { threadId: "thr_beta" }));
+});
+
+test("a long dictation gets 35 seconds, and the backup model only what is left of the composer's 55", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  const limits = [];
+  const slow = createHarness({
+    complete: ({ timeoutMs }) => {
+      limits.push(timeoutMs);
+      t.mock.timers.tick(timeoutMs);
+      throw new Error("timed out");
+    },
+  });
+  await assert.rejects(slow.dictate(VAGUE, { threadId: "thr_beta" }));
+  assert.equal(limits.length, 2);
+  assert.ok(limits[0] >= 35_000);
+  assert.ok(limits[0] + limits[1] < 55_000);
 });
 
 test("short voice replies and slash commands stay raw and never reach a model", async () => {

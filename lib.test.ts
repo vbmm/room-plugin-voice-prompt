@@ -75,7 +75,11 @@ test("isIgnoredProjectEntry skips secrets, dependencies and assets", () => {
 test("extractVoiceTranscript, draftContainsTranscript, and startsWithCommand", () => {
   assert.equal(extractVoiceTranscript({ id: "j1", status: "completed", text: "fix race" }), "fix race");
   assert.equal(extractVoiceTranscript({ id: "j1", status: "pending" }), null);
-  assert.equal(draftContainsTranscript("Hello   world", "hello world"), true);
+  assert.equal(draftContainsTranscript("First. Hello   world", "hello world"), true);
+  assert.equal(
+    draftContainsTranscript("Rename it, and run the tests before finishing.", "Fix the login, and run the tests before finishing."),
+    false,
+  );
   assert.equal(extractVoiceTranscript({ id: "job_1" }), null);
   assert.equal(extractVoiceTranscript({ text: "  " }), null);
   assert.equal(startsWithCommand("!prompt hi", []), true);
