@@ -53,7 +53,7 @@ const REWRITE_SCHEMA = {
   additionalProperties: false,
 };
 
-// The last list of models Cloudroom gave, kept across reloads, and the selected model when that list lacks it.
+// The last list of models Cloudroom gave, kept across reloads, and the selected model when the menu would not show it.
 const MODEL_LIST_KEY = "model-list";
 const modelListSchema = z.object({
   services: z
@@ -65,7 +65,7 @@ const modelListSchema = z.object({
       }),
     )
     .min(1),
-  unlisted: z.string().min(1).nullable(),
+  kept: z.string().min(1).nullable(),
 });
 const MODEL_LIST_REFRESH_MS = 60 * 60_000;
 const MODEL_LIST_RETRY_MS = 60_000;
@@ -79,7 +79,7 @@ interface ProjectCacheEntry {
 export default async function voicePromptPlugin(room: RoomPluginApi) {
   // Cloudroom takes a menu's entries only while the plugin loads. Until a list is known, the model is a text field.
   const modelList = modelListSchema.safeParse(await room.storage.kv.get(MODEL_LIST_KEY)).data ?? null;
-  const menu = modelList && modelOptions(modelList.services, modelList.unlisted);
+  const menu = modelList && modelOptions(modelList.services, modelList.kept);
   const rewriteModel = {
     label: "Rewrite model",
     description: `Light, cheap models come first. If the model fails, ${BACKUP_MODEL} takes over. Models on Antigravity also receive your global rules (~/.gemini/AGENTS.md), so a vague dictation can pick up words from another project.`,
@@ -158,8 +158,9 @@ export default async function voicePromptPlugin(room: RoomPluginApi) {
     // A reload cuts the rewrites in progress, so it waits for them.
     if (signal.aborted || rewritesInProgress > 0) return false;
     if (selected !== stored) await settings.experimental_set({ rewriteModel: selected });
-    const next = modelListSchema.parse({ services, unlisted: selected === found ? null : selected });
-    if (JSON.stringify(modelOptions(next.services, next.unlisted)) !== JSON.stringify(menu)) {
+    const isShown = modelOptions(services, null).some(({ value }) => value === selected);
+    const next = modelListSchema.parse({ services, kept: isShown ? null : selected });
+    if (JSON.stringify(modelOptions(next.services, next.kept)) !== JSON.stringify(menu)) {
       await room.storage.kv.set(MODEL_LIST_KEY, next);
       // Not awaited: the reload waits for this service to stop.
       void room.sdk.plugins.reload({ pluginId: room.pluginId }).catch((err) => room.log.warn(`reload failed: ${String(err)}`));

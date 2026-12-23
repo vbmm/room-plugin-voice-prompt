@@ -30,10 +30,10 @@ From GitHub:
 room-cli plugin install https://github.com/vbmm/room-plugin-voice-prompt
 ```
 
-To stay on a release line, install from a version range. `room-cli plugin update` then moves you to later `0.7.x` releases:
+To stay on a release line, install from a version range. `room-cli plugin update` then moves you to later `0.8.x` releases:
 
 ```sh
-room-cli plugin install 'git:https://github.com/vbmm/room-plugin-voice-prompt.git@^0.7.0'
+room-cli plugin install 'git:https://github.com/vbmm/room-plugin-voice-prompt.git@^0.8.0'
 ```
 
 The repository ships the built `dist/` folder, so neither install runs npm.
@@ -52,12 +52,14 @@ Open them in **Settings > Plugins > Voice Prompt**, or use `room-cli plugin conf
 
 ### The model menu
 
-The menu lists the models of every Cloudroom service that can rewrite, such as Claude Code, Codex, and Antigravity. Light, cheap families come first (Haiku, Helium), then Sonnet and Neon, then Opus and Carbon, then Fable. Within a group, the newest version comes first. Two kinds of entries are left out because a rewrite gains nothing from them: the 1M-context variants and the Antigravity orchestrators.
+The menu lists the models of every Cloudroom service that can rewrite, such as Claude Code, Codex, and Antigravity. Light, cheap families come first (Haiku, Helium), then Sonnet and Neon, then Opus and Carbon, then Fable. Each entry ends with its weight, from `light` to `very heavy`, based on the published price per token. A family the plugin does not know has no weight and sits in the middle.
+
+Only the newest version of each model is shown, plus the default and the model you selected. Two kinds of entries are left out because a rewrite gains nothing from them: the 1M-context variants and the Antigravity orchestrators.
 
 The plugin asks Cloudroom for the list when it loads and every hour. When the list changes, the plugin reloads itself to update the menu.
 
 - A name you typed in an earlier version, such as `Helium`, moves to its menu entry when it fits exactly one.
-- A saved model that is not listed stays selected and stays in use. The menu marks it "not listed now".
+- A saved model stays selected and stays in use, even when a newer version comes out. When Cloudroom no longer lists it, the menu marks it "not listed now".
 - A service that cannot list its models keeps the ones it had. With no list at all, the setting stays a text field that takes `<service>/<model>`.
 
 If the model fails, the plugin tries `claude-code/claude-haiku-5-5` once with the same prompt.

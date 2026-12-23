@@ -19869,6 +19869,7 @@ var FAMILY_WEIGHT = {
   astra: 3
 };
 var UNKNOWN_WEIGHT = 1;
+var WEIGHT_NAMES = ["light", "medium", "heavy", "very heavy"];
 var HIDDEN = /\[1m\]$|orchestrator/;
 var words = (text) => text.toLowerCase().match(/[a-z]+|\d+/g) ?? [];
 function compareVersions(a, b) {
@@ -19883,17 +19884,21 @@ function describe3(model) {
   const family = parts.find((part) => part in FAMILY_WEIGHT);
   return {
     family: family ?? model,
+    weightName: family === void 0 ? null : WEIGHT_NAMES[FAMILY_WEIGHT[family]],
     weight: family === void 0 ? UNKNOWN_WEIGHT : FAMILY_WEIGHT[family],
     version: parts.filter((part) => /^\d/.test(part)).map(Number)
   };
 }
 function rankModels(services) {
   const entries = services.flatMap((service) => {
-    const described = service.models.filter(({ model }) => !HIDDEN.test(model)).map(({ model, displayName }) => ({
-      value: `${service.id}/${model}`,
-      label: `${displayName} \xB7 ${service.displayName}`,
-      ...describe3(model)
-    }));
+    const described = service.models.filter(({ model }) => !HIDDEN.test(model)).map(({ model, displayName }) => {
+      const description = describe3(model);
+      return {
+        value: `${service.id}/${model}`,
+        label: [displayName, service.displayName, description.weightName].filter((part) => part !== null).join(" \xB7 "),
+        ...description
+      };
+    });
     return described.map((entry) => ({
       ...entry,
       newerVersions: described.filter(
@@ -19901,14 +19906,13 @@ function rankModels(services) {
       ).length
     }));
   });
-  return entries.sort((a, b) => a.weight - b.weight || a.newerVersions - b.newerVersions).map(({ value, label }) => ({ value, label }));
+  return entries.sort((a, b) => a.weight - b.weight || a.newerVersions - b.newerVersions).map(({ value, label, newerVersions }) => ({ value, label, newest: newerVersions === 0 }));
 }
-function modelOptions(services, unlisted) {
-  const options = rankModels(services);
-  for (const value of [unlisted, DEFAULT_MODEL]) {
-    if (value !== null && !options.some((option) => option.value === value)) {
-      options.push({ value, label: `${value} (not listed now)` });
-    }
+function modelOptions(services, kept) {
+  const always = [kept, DEFAULT_MODEL].filter((value) => value !== null);
+  const options = rankModels(services).filter(({ value, newest }) => newest || always.includes(value)).map(({ value, label }) => ({ value, label }));
+  for (const value of new Set(always)) {
+    if (!options.some((option) => option.value === value)) options.push({ value, label: `${value} (not listed now)` });
   }
   return options;
 }
@@ -19964,13 +19968,13 @@ var modelListSchema = external_exports.object({
       models: external_exports.array(external_exports.object({ model: external_exports.string().min(1), displayName: external_exports.string() }))
     })
   ).min(1),
-  unlisted: external_exports.string().min(1).nullable()
+  kept: external_exports.string().min(1).nullable()
 });
 var MODEL_LIST_REFRESH_MS = 60 * 6e4;
 var MODEL_LIST_RETRY_MS = 6e4;
 async function voicePromptPlugin(room) {
   const modelList = modelListSchema.safeParse(await room.storage.kv.get(MODEL_LIST_KEY)).data ?? null;
-  const menu = modelList && modelOptions(modelList.services, modelList.unlisted);
+  const menu = modelList && modelOptions(modelList.services, modelList.kept);
   const rewriteModel = {
     label: "Rewrite model",
     description: `Light, cheap models come first. If the model fails, ${BACKUP_MODEL} takes over. Models on Antigravity also receive your global rules (~/.gemini/AGENTS.md), so a vague dictation can pick up words from another project.`,
@@ -20033,8 +20037,9 @@ async function voicePromptPlugin(room) {
     const selected = found !== null && (menu ?? [{ value: found }]).some(({ value }) => value === found) ? found : named;
     if (signal.aborted || rewritesInProgress > 0) return false;
     if (selected !== stored) await settings.experimental_set({ rewriteModel: selected });
-    const next = modelListSchema.parse({ services, unlisted: selected === found ? null : selected });
-    if (JSON.stringify(modelOptions(next.services, next.unlisted)) !== JSON.stringify(menu)) {
+    const isShown = modelOptions(services, null).some(({ value }) => value === selected);
+    const next = modelListSchema.parse({ services, kept: isShown ? null : selected });
+    if (JSON.stringify(modelOptions(next.services, next.kept)) !== JSON.stringify(menu)) {
       await room.storage.kv.set(MODEL_LIST_KEY, next);
       void room.sdk.plugins.reload({ pluginId: room.pluginId }).catch((err) => room.log.warn(`reload failed: ${String(err)}`));
     }

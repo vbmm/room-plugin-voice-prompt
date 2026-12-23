@@ -15,4 +15,4 @@ Threads never mix. Every rewrite is a separate request with no tools and no hist
 
 ## Requirements
 
-Claude Code, signed in. Rewrites use Claude Opus 5.5, with Claude Haiku 5.5 as the backup, and count against your own plan. You can name another model in the plugin settings.
+Claude Code, signed in. Rewrites use Claude Opus 5.5, with Claude Haiku 5.5 as the backup, and count against your own plan. You can pick another model from a menu in the plugin settings, light ones first.
