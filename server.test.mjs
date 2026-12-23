@@ -341,7 +341,7 @@ test("the model setting becomes a menu of what Cloudroom lists, light models fir
 
   assert.equal(h.field().type, "select");
   assert.deepEqual(h.field().options, [HAIKU, HELIUM, DEFAULT]);
-  assert.equal(h.field().experimental_optionLabels[HAIKU], "Haiku 5.5 · claude-code");
+  assert.equal(h.field().experimental_optionLabels[HAIKU], "Haiku 5.5 · claude-code · light");
   assert.equal(h.selected(), DEFAULT);
   assert.equal(h.reloads(), 1);
 
@@ -499,4 +499,18 @@ test("a list that arrives after the plugin was unloaded is dropped", async () =>
   await settle();
   assert.equal(h.reloads(), 0);
   assert.equal(h.kv.size, 0);
+});
+
+test("an older model that was selected before the update stays selected, until another one is picked", async () => {
+  const OLD_HAIKU = "claude-code/claude-haiku-4-5";
+  const catalog = { "claude-code": [...CATALOG["claude-code"], ["claude-haiku-4-5", "Haiku 4.5"]] };
+  const h = await createHarness({ catalog, settings: { rewriteModel: OLD_HAIKU } });
+  await settle();
+  assert.equal(h.selected(), OLD_HAIKU);
+  assert.equal(h.field().experimental_optionLabels[OLD_HAIKU], "Haiku 4.5 · claude-code · light");
+  h.pick(HAIKU);
+  await h.load();
+  await settle();
+  assert.deepEqual(h.field().options, [HAIKU, DEFAULT]);
+  h.close();
 });

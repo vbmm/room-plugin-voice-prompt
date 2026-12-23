@@ -39,27 +39,22 @@ const CATALOG: ServiceModels[] = [
     ),
   },
 ];
-const labels = (services: ServiceModels[]) => rankModels(services).map((option) => option.label);
+const labels = (services: ServiceModels[], selected: string | null = null) =>
+  modelOptions(services, selected).map((option) => option.label);
 
-test("light models come first, then the bigger ones, and the newest version of a model before its older ones", () => {
+test("the menu shows the newest version of each model, light ones first, and the default", () => {
   assert.deepEqual(labels(CATALOG), [
-    "Haiku 5.5 · Claude Code",
-    "Gemini Helium · Antigravity",
-    "Gemini Hydrogen · Antigravity",
-    "Haiku 4.5 · Claude Code",
-    "Sonnet 5.6 · Claude Code",
-    "Gemini Neon · Antigravity",
-    "Claude Sonnet 5.5 · Antigravity",
-    "Sonnet 5.5 · Claude Code",
-    "Sonnet 5 · Claude Code",
-    "Opus 5.6 · Claude Code",
-    "Gemini Carbon · Antigravity",
-    "Claude Opus 5.5 · Antigravity",
-    "Opus 5.5 · Claude Code",
-    "Opus 5 · Claude Code",
-    "Opus 4.8 · Claude Code",
-    "Fable 5.2 · Claude Code",
-    "Fable 5.1 · Claude Code",
+    "Haiku 5.5 · Claude Code · light",
+    "Gemini Helium · Antigravity · light",
+    "Gemini Hydrogen · Antigravity · light",
+    "Sonnet 5.6 · Claude Code · medium",
+    "Gemini Neon · Antigravity · medium",
+    "Claude Sonnet 5.5 · Antigravity · medium",
+    "Opus 5.6 · Claude Code · heavy",
+    "Gemini Carbon · Antigravity · heavy",
+    "Claude Opus 5.5 · Antigravity · heavy",
+    "Opus 5.5 · Claude Code · heavy",
+    "Fable 5.2 · Claude Code · very heavy",
   ]);
 });
 
@@ -68,24 +63,31 @@ test("the order does not depend on the order Cloudroom lists a service's models 
   assert.deepEqual(labels([claude]), labels([CATALOG[0]]));
 });
 
-test("a model of an unknown family sits between the light and the big ones", () => {
+test("a model of an unknown family sits between the light and the big ones, with no weight named", () => {
   const service = {
     id: "codex",
     displayName: "Codex",
     models: models(["gpt-9-quasar", "GPT-9 Quasar"], ["gpt-6.3-astra", "GPT-6.3 Astra"], ["gpt-6-luna", "GPT-6 Luna"], ["gemini-9", "Gemini 9"], ["gpt-9-mini", "GPT-9 Mini"]),
   };
-  assert.deepEqual(labels([service]), ["GPT-6 Luna · Codex", "GPT-9 Mini · Codex", "GPT-9 Quasar · Codex", "Gemini 9 · Codex", "GPT-6.3 Astra · Codex"]);
+  assert.deepEqual(labels([CATALOG[0], service]).filter((label) => label.includes("Codex")), [
+    "GPT-6 Luna · Codex · light",
+    "GPT-9 Mini · Codex · light",
+    "GPT-9 Quasar · Codex",
+    "Gemini 9 · Codex",
+    "GPT-6.3 Astra · Codex · very heavy",
+  ]);
+});
+
+test("a selected older version stays in the menu under its own name", () => {
+  const added = labels(CATALOG, "claude-code/claude-haiku-4-5-20251001").filter((label) => !labels(CATALOG).includes(label));
+  assert.deepEqual(added, ["Haiku 4.5 · Claude Code · light"]);
 });
 
 test("the menu keeps a model that is no longer listed, and always has the default", () => {
-  const ranked = rankModels([CATALOG[1]]);
-  const options = modelOptions([CATALOG[1]], "claude-code/claude-haiku-3");
-  assert.deepEqual(options.slice(0, ranked.length), ranked);
-  assert.deepEqual(options.slice(ranked.length), [
+  assert.deepEqual(modelOptions([CATALOG[1]], "claude-code/claude-haiku-3").slice(-2), [
     { value: "claude-code/claude-haiku-3", label: "claude-code/claude-haiku-3 (not listed now)" },
     { value: "claude-code/claude-opus-5-5", label: "claude-code/claude-opus-5-5 (not listed now)" },
   ]);
-  assert.deepEqual(modelOptions(CATALOG, null), rankModels(CATALOG));
 });
 
 test("a name typed by hand finds its model, unless it fits none or several", () => {
